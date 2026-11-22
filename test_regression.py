@@ -37,8 +37,7 @@ def find_models_dir():
     except Exception:
         pass
     candidates += [
-        "/Volumes/CT-nvme/llama-1.0.0-vulkan-x64/models",
-        "/Volumes/CT-nvme/llama-bin-win-vulkan-x64/models",
+        "/Volumes/CT/models",
     ]
     for d in candidates:
         if d and os.path.isdir(d):
@@ -459,6 +458,63 @@ def test_scan_models_skips_mtp():
 
 
 # ============== GUI 无头验证 ==============
+# ============== llama.cpp 联网升级（11-19） ==============
+def test_upgrade_pick_asset():
+    import gui
+    rel = {"tag_name": "b12541", "assets": [
+        {"name": "llama-b12541-bin-macos-x64.tar.gz", "browser_download_url": "u-mac-x64"},
+        {"name": "llama-b12541-bin-macos-arm64.tar.gz", "browser_download_url": "u-mac-arm"},
+        {"name": "llama-b12541-bin-win-cpu-x64.zip", "browser_download_url": "u-win-x64"},
+        {"name": "llama-b12541-bin-ubuntu-x64.tar.gz", "browser_download_url": "u-linux"}]}
+    assert gui.platform_asset(rel, "darwin", "x64") == (12541, "u-mac-x64"), "darwin x64 应精确命中"
+    assert gui.platform_asset(rel, "darwin", "arm64") == (12541, "u-mac-arm")
+    assert gui.platform_asset(rel, "win32", "x64") == (12541, "u-win-x64")
+    assert gui.platform_asset(rel, "win32", "arm64") is None, "资产清单无 win arm64 → None"
+    assert gui.platform_asset(rel, "linux", "x64") is None, "linux 无选择逻辑"
+    assert gui.platform_asset({"tag_name": "v9", "assets": rel["assets"]}, "darwin", "x64") is None, \
+        "非 b 号 tag 应拒绝"
+    ok("升级: 平台资产选择（mac/win 精确命中、缺资产/非 b 号 tag → None）")
+
+
+def test_upgrade_rotate():
+    import gui, tempfile
+    with tempfile.TemporaryDirectory() as td:
+        for n in (12000, 12100, 12200):
+            d = os.path.join(td, f"llama-b{n}")
+            os.makedirs(d)
+            open(os.path.join(d, "llama-server"), "w").close()
+        dropped = gui.rotate_old_builds(12200, bindir=td)
+        assert [os.path.basename(p) for p in dropped] == ["llama-b12000"], \
+            f"只该删最旧 b12000（保留最近 1 旧版 b12100）: {dropped}"
+        assert os.path.isdir(os.path.join(td, "llama-b12100")), "最近旧版必须保留"
+        # 在用引擎二进制落在 b12100 内 → 即使轮次也删不得
+        d3 = os.path.join(td, "llama-b12300")
+        os.makedirs(d3)
+        open(os.path.join(d3, "llama-server"), "w").close()
+        dropped2 = gui.rotate_old_builds(12300,
+                                          running_bin=os.path.join(td, "llama-b12100", "llama-server"),
+                                          bindir=td)
+        assert dropped2 == [], f"在用版本不得删除: {dropped2}"
+        assert os.path.isdir(os.path.join(td, "llama-b12100")), "在用目录必须仍在"
+    ok("升级: 轮次删除只留最近 1 个旧版 + 保护正在运行的版本")
+
+
+def test_upgrade_current_num():
+    import gui
+    n, src = gui.current_vanilla_num({"vanilla_bin": "/x/engines/b12503-cpu/llama-b12503/llama-server"})
+    assert n == 12503, f"应从配置路径解析 b12503，得 {n}"
+    orig = gui.local_llama_builds
+    gui.local_llama_builds = lambda bindir=None: []
+    try:
+        assert gui.current_vanilla_num({}) == (None, ""), "空配置 + 无本地 bin → (None, '')"
+        gui.local_llama_builds = lambda bindir=None: [(12359, "/x/bin/llama-b12359")]
+        n2, _s2 = gui.current_vanilla_num({"vanilla_bin": "/usr/local/bin/llama-server"})
+        assert n2 == 12359, f"路径无 b 号时应回退本地 bin 最高号，得 {n2}"
+    finally:
+        gui.local_llama_builds = orig
+    ok("升级: 本地现值解析（配置路径 b 号 → 本地 bin 最高号 → None）")
+
+
 def test_gui_headless_37_params():
     import tkinter as tk
     from tkinter import ttk
@@ -468,8 +524,8 @@ def test_gui_headless_37_params():
     from gui import App
     app = App(root)
     root.update()
-    # 38 个参数
-    assert len(app.pv) == 38, f"参数数量 {len(app.pv)} != 38"
+    # 36 个参数（11-22 起：删 moe_cache_cpu_share + reasoning_format，由 38 → 36）
+    assert len(app.pv) == 36, f"参数数量 {len(app.pv)} != 36"
     # 所有 OptionMenu 垫首 "default" + 自由编辑 Combobox width=12
     FREE_EDIT_KEYS = {"ngl", "threads", "mmproj", "mmproj_device",
                       "spec_type", "spec_draft_model", "spec_draft_n_max"}
@@ -640,7 +696,8 @@ def test_syntax_check():
 # 故把建 Tk 的 4 项 GUI 测试各自放进独立子进程（全新 Tcl 解释器，贴生产语义），
 # 父进程只收集机器判定行 RESULT:PASS/FAIL/SKIP 并汇总计数，避免跨进程 Tcl 状态污染。
 GUI_SUBPROC = {"test_gui_headless_37_params", "test_gui_button_bindings",
-               "test_state_persistence_save_load", "test_gui_gen_command_click"}
+               "test_state_persistence_save_load", "test_gui_gen_command_click",
+               "test_gui_upgrade_row", "test_gui_image_page"}
 
 
 def _run_gui_in_subprocess(test_fn):
@@ -722,6 +779,133 @@ def test_gui_gen_command_click():
     ok("GUI: 「生成指令」按钮端到端（命令生成 + OptionMenu 候选重建不崩）")
 
 
+def test_gui_upgrade_row():
+    import tkinter as tk, json
+    root = tk.Tk()
+    root.withdraw()
+    from gui import App
+    app = App(root)
+    root.update()
+    # 升级行控件存在，按钮初始可用（ttk cget 返回 Tcl index 对象，须 str() 后比较）
+    assert getattr(app, "upg_btn", None) is not None, "缺升级按钮 upg_btn"
+    assert getattr(app, "up_ver_lbl", None) is not None, "缺版本标签 up_ver_lbl"
+    assert str(app.upg_btn.cget("state")) == "normal", f"初始状态应 normal: {app.upg_btn.cget('state')!r}"
+    info = {"cur_num": 12503, "stable_num": 12359, "latest_num": 12541,
+            "latest_url": "https://example/x", "stable_url": "https://example/y",
+            "cur_src": "/x/engines/b12503-cpu/llama-b12503/llama-server"}
+    # __UPG_ASK__（有新版）：弹窗必须含 本地当前 label + 「下载并安装」按钮 + 「取消」按钮
+    #（11-20 修：ttk.Label 误带 padx/pady 构造参 → TclError:unknown option -padx → 连累 pump → 弹窗空白）
+    ask_info = {"cur_num": 12541, "stable_num": 12359, "latest_num": 12554,
+                "latest_url": "https://example/b12554", "stable_url": None,
+                "cur_src": "/Users/dx/llama-shell/bin/llama-b12541/llama-server"}
+    app.q.put("__UPG_ASK__:" + json.dumps(ask_info))
+    root.after(300)
+    root.update()
+    tops = [w for w in root.winfo_children() if w.winfo_class() == "Toplevel"]
+    assert tops, "__UPG_ASK__ 未建弹窗 Toplevel"
+    _texts = []
+    for _c in tops[-1].winfo_children():
+        try:
+            _texts.append(str(_c.cget("text")))
+        except Exception:
+            pass
+    assert any("本地当前" in t for t in _texts), f"弹窗缺「本地当前」label: {_texts!r}"
+    assert any("下载并安装" in t for t in _texts), f"弹窗缺「下载并安装」按钮: {_texts!r}"
+    assert any(t.strip() == "取消" for t in _texts), f"弹窗缺「取消」按钮: {_texts!r}"
+    tops[-1].destroy()
+    # __UPG_INFO__（本地已最新路径）：pump 刷新标签 + 恢复按钮
+    app.q.put("__UPG_INFO__:" + json.dumps(info))
+    root.after(150)
+    root.update()
+    assert "b12541" in app.up_ver_lbl.cget("text"), \
+        f"版本标签未刷新: {app.up_ver_lbl.cget('text')}"
+    # __UPG_FAIL__（下载/取消路径）：恢复按钮、清 _upgrading、标签显示中断
+    app._upgrading = True
+    app.upg_btn.config(state="disabled")
+    app.q.put("__UPG_FAIL__:网络超时")
+    root.after(150)
+    root.update()
+    assert str(app.upg_btn.cget("state")) == "normal" and not app._upgrading, "FAIL 事件未恢复按钮"
+    assert "已中断" in app.up_ver_lbl.cget("text"), f"中断标签未更新: {app.up_ver_lbl.cget('text')}"
+    # __UPG_DONE__（安装成功路径）：写回 vanilla_bin + 刷新标签 + 恢复按钮，且不抛异常
+    # （11-20 修：消费者缺切片冒号 → item[13] 单字符 '{' → JSONDecodeError）
+    import gui
+    saved_cfg = {}
+    gui._load_config = lambda: {"vanilla_bin": "/tmp/orig", "tosh_bin": "/tmp/tosh"}
+    gui._save_config = lambda cfg: saved_cfg.update(cfg)
+    app._upgrading = True
+    app.upg_btn.config(state="disabled")
+    app.q.put("__UPG_DONE__:" + json.dumps(
+        {"num": 12541, "path": "/Users/dx/llama-shell/bin/llama-b12541/llama-server",
+         "dropped": []}))
+    root.after(150)
+    root.update()
+    assert saved_cfg.get("vanilla_bin") == "/Users/dx/llama-shell/bin/llama-b12541/llama-server", \
+        f"__UPG_DONE__ 未写回 vanilla_bin: {saved_cfg!r}"
+    assert "已安装 b12541" in app.up_ver_lbl.cget("text"), \
+        f"DONE 标签未更新: {app.up_ver_lbl.cget('text')!r}"
+    assert str(app.upg_btn.cget("state")) == "normal" and not app._upgrading, \
+        "__UPG_DONE__ 未恢复按钮"
+    root.destroy()
+    ok("GUI 无头: 升级行控件 + __UPG_INFO__/__UPG_FAIL__/__UPG_DONE__ 事件恢复")
+
+
+def test_gui_image_page():
+    import tkinter as tk
+    root = tk.Tk(); root.withdraw()
+    from gui import App
+    app = App(root); root.update()
+    def packed(w):
+        try: return bool(w.pack_info())
+        except Exception: return False
+    # 导航按钮 + 初始文字页
+    assert hasattr(app, "_nav_text_btn") and hasattr(app, "_nav_img_btn"), "缺导航按钮"
+    assert app.page == "text" and packed(app.f_p) and not packed(app.f_img_top) and not packed(app.f_img_bot), "初始应为文字页"
+    # 切图片页（仅可见性，确定性）
+    app._set_page_visible("image"); root.update()
+    assert app.page == "image"
+    assert packed(app.f_img_top) and packed(app.f_img_bot) and packed(app.img_previewf) and packed(app.img_engbar), "图片帧未显示"
+    assert not packed(app.f_p) and not packed(app.logf) and not packed(app.upgbar), "文字帧/升级条应隐藏"
+    # T2I 参数控件齐全
+    for k in ("aspect","res","cfg","sampler","steps","seed","format","model","encoder","vae"):
+        assert k in app.ipv, f"缺 T2I 参数 {k}"
+    assert "prompt" in app.itext and "neg" in app.itext, "缺提示词/负面文本框"
+    assert hasattr(app, "lora_frame") and hasattr(app, "lora_chosen"), "缺 LoRA 定制(下拉+已选列表)"
+    assert hasattr(app, "lora_pick_dd") and hasattr(app, "img_grid"), "缺 LoRA 下拉 / 2列预览网格"
+    # 合成条目 → 预填 + 组装命令（不依赖 NVMe）
+    fake = {"name":"fake","dir":"/x","model":"/x/m.gguf","encoder":"/x/e.gguf",
+            "vae":"/x/v.safetensors","loras":"/x/l","prefill":{},
+            "model_variants":["/x/m.gguf"],"encoders":["/x/e.gguf"],"vae_cands":["/x/v.safetensors"]}
+    app._fill_tree_image([fake]); app._img_model = fake
+    app._img_prefill_from_model(fake)
+    assert app.ipv["aspect"].get()=="16:9" and app.ipv["res"].get()=="768", "无配方默认应 16:9/768"
+    # 采样器 + per-LoRA 双权重（B 配方：两个 LoRA 各自权重 0.8 / 0.5；下拉选中→lora_chosen）
+    app.ipv["sampler"].set("euler")
+    app.lora_chosen = {"lora-a": tk.DoubleVar(value=0.8), "lora-b": tk.DoubleVar(value=0.5)}
+    app._set_img_text("prompt","test prompt"); app._set_img_text("neg","noise")
+    app._refresh_recommend(); root.update()
+    cmd = app.cmd.get("1.0","end").strip()
+    assert "--diffusion-model /x/m.gguf" in cmd and "--llm /x/e.gguf" in cmd, f"命令缺三件: {cmd[:80]}"
+    assert "-W 768" in cmd and "-H 432" in cmd, f"16:9/768 应算 768x432: {cmd[:80]}"
+    assert "--steps 16" in cmd and "--cfg-scale 1.1" in cmd, "步数/cfg 未入命令"
+    assert "--sampling-method euler" in cmd, "采样器未入命令"
+    assert "<lora:lora-a:0.80>" in cmd and "<lora:lora-b:0.50>" in cmd, "per-LoRA 双权重未入命令"
+    assert "--lora-model-dir" in cmd, "缺 --lora-model-dir"
+    assert "test prompt" in cmd and "-n noise" in cmd, "提示词/负向未入命令"
+    # 预设 round-trip（image 页）
+    st = app._current_state()
+    assert st.get("page")=="image" and st["img_params"]["steps"]=="16", "image 状态捕获失败"
+    assert st.get("img_lora")=={"lora-a":0.8,"lora-b":0.5}, "img_lora 未捕获已选 LoRA 权重"
+    app.ipv["steps"].set("8"); app._apply_state(st)
+    assert app.ipv["steps"].get()=="16", "预设回套失败"
+    # 切回文字页
+    app._set_page_visible("text"); root.update()
+    assert packed(app.f_p) and packed(app.logf), "切回文字页失败"
+    assert not packed(app.f_img_top) and not packed(app.f_img_bot), "切回文字页图片块应隐藏"
+    root.destroy()
+    ok("GUI 无头: 图片页（导航/切页/T2I参数/命令/默认16:9_768/预设）")
+
+
 # ============== 运行所有 ==============
 if __name__ == "__main__":
     # 子进程单测入口：python3 test_regression.py --run-one <testfn_name>
@@ -763,9 +947,14 @@ if __name__ == "__main__":
         test_build_cmd_spec_draft_model_guard,
         test_mtp_cands_autodetect,
         test_scan_models_skips_mtp,
+        test_upgrade_pick_asset,
+        test_upgrade_rotate,
+        test_upgrade_current_num,
         test_gui_headless_37_params,
         test_gui_button_bindings,
         test_gui_gen_command_click,
+        test_gui_upgrade_row,
+        test_gui_image_page,
         test_pick_engine_moe_to_tosh,
         test_pick_engine_dense_metal_to_tosh,
         test_pick_engine_dense_no_metal_to_vanilla,
