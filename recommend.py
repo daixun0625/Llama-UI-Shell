@@ -382,6 +382,8 @@ FLAG_MAP = {
     # MTP（Multi-Token Prediction）投机解码，b12212 vanilla 实测支持
     "spec_type": lambda v: ["--spec-type", str(v)] if str(v).strip() not in ("", "off", "none", "default", "不配置") else None,
     "spec_draft_model": lambda v: ["--spec-draft-model", str(v)] if str(v).strip() not in ("", "off", "auto", "default", "不配置") else None,
+    # --lora 适配器（文本主模型 LoRA，如 inkling2-mini）；仅 vanilla 引擎可用，非 vanilla 在 build_command 剥掉
+    "lora": lambda v: ["--lora", str(v)] if str(v).strip() not in ("", "off", "auto", "default", "不配置") else None,
     "spec_draft_n_max": lambda v: ["--spec-draft-n-max", str(v)] if str(v).strip() not in ("", "default", "不配置") else None,
     "spec_draft_cache_type_k": lambda v: ["--cache-type-k-draft", str(v)] if str(v).strip() not in ("", "auto", "default", "不配置") else None,
     "spec_draft_cache_type_v": lambda v: ["--cache-type-v-draft", str(v)] if str(v).strip() not in ("", "auto", "default", "不配置") else None,
@@ -492,6 +494,46 @@ def merge_custom_overrides(cmd_tokens: list, override_args: str) -> tuple[list, 
     return base + user, hit
 
 
+def _has_cpu_experts(cmd) -> bool:
+    """命令是否含 CPU 驻留专家：-ncmoe/--n-cpu-moe N>0，或 -cmoe/--cpu-moe。
+    --moe-cache-mib 只对这种情形有效（给 CPU 专家配 GPU 缓存）。"""
+    for i, x in enumerate(cmd):
+        if x in ("--n-cpu-moe", "-ncmoe"):
+            if i + 1 < len(cmd) and str(cmd[i + 1]).strip() not in ("0", ""):
+                return True
+        if x in ("--cpu-moe", "-cmoe"):
+            return True
+    return False
+
+
+def _strip_ik_flags(cmd) -> list:
+    """ik_llama.cpp 纯 CPU 后端不支持这些 vanilla 旗标（否则报 unknown argument → 打印 help 退出）：
+    - -ngl / --n-gpu-layers（无 GPU 层概念，纯 CPU）→ 剥 flag + 值
+    - --agent（无 agent 子系统）→ 剥
+    - --cache-reuse（无该旗标）→ 剥 flag + 值
+    （温度 shell 已发长形 --temp，无需转换。）"""
+    skip_with_val = {"-ngl", "--n-gpu-layers", "--cache-reuse"}
+    skip_no_val = {"--agent"}
+    out, i, n = [], 0, len(cmd)
+    while i < n:
+        t = cmd[i]
+        if t in skip_with_val:
+            i += 1
+            if i < n and not cmd[i].startswith("-"):
+                i += 1          # 吃掉其值
+            continue
+        if t in skip_no_val:
+            i += 1
+            continue
+        out.append(t)
+        i += 1
+    return out
+
+
+def _is_ik_binary(binary: str) -> bool:
+    return "/ik/bin/" in (binary or "") or binary == globals().get("IK_BIN", "")
+
+
 def build_command(st: dict, hw: Hardware, plan: dict, binary: str,
                   port: int = 8080, host: str = "127.0.0.1", extra: list | None = None,
                   dynamic_moe: bool = False,
@@ -511,6 +553,10 @@ def build_command(st: dict, hw: Hardware, plan: dict, binary: str,
             cmd += shlex.split(override_args.strip())
         return cmd
     p = dict(params or {})
+    # --lora 仅 vanilla 引擎支持（ik fork 报 token_embd 形状错 / tosh 未验证）→ 非 vanilla 剥掉，防 ik 拒载
+    _lora_v = str(p.get("lora", "")).strip()
+    if _lora_v not in ("", "off", "auto", "default", "不配置") and (_is_ik_binary(binary) or "ToshLLM" in binary):
+        p.pop("lora", None)
     cmoe_on = p.get("cpu_moe") == "on"
     # ngl：面板可显式指定（含预填的具体数字）；auto 时按 plan 走；default 不下发
     ngl_param = str(p.get("ngl", "auto")).strip()
@@ -546,6 +592,10 @@ def build_command(st: dict, hw: Hardware, plan: dict, binary: str,
         p = dict(p)
         p["cache_type_k"] = p.pop("cache_type")
         p["cache_type_v"] = p["cache_type_k"]
+    # MTP 引擎感知：面板概念 "mtp" → ik 用 "mtp:n_max=1,p_min=0.0"，vanilla/tosh 用 "draft-mtp"
+    if str(p.get("spec_type", "")).strip() == "mtp":
+        p = dict(p)
+        p["spec_type"] = "mtp:n_max=1,p_min=0.0" if _is_ik_binary(binary) else "draft-mtp"
     spec_on = str(p.get("spec_type", "off")).strip() not in ("", "off", "none", "default", "不配置")
     is_tosh = "ToshLLM" in binary
     for key, val in p.items():
@@ -553,8 +603,8 @@ def build_command(st: dict, hw: Hardware, plan: dict, binary: str,
             continue
         if key in ("moe_cache_mib", "moe_cache_cpu_share") and is_tosh:
             continue  # ToshLLM 二进制无 moe-cache-* 旗标（help 实测）
-        if key in ("spec_draft_model", "spec_draft_n_max") and not spec_on:
-            continue  # MTP 关闭时不单独下发 draft 参数
+        if key in ("spec_draft_model", "spec_draft_n_max", "spec_draft_cache_type_k", "spec_draft_cache_type_v") and not spec_on:
+            continue  # MTP/投机解码关闭时不单独下发 draft 参数（含 draft cache 类型）
         if key == "ncpu_moe" and cmoe_on:
             continue  # --cpu-moe 已含全部专家上 CPU，-ncmoe 冗余
         fn = FLAG_MAP.get(key)
@@ -566,6 +616,19 @@ def build_command(st: dict, hw: Hardware, plan: dict, binary: str,
     if extra:
         cmd += extra
     cmd = merge_custom_overrides(cmd, override_args)[0]
+    # --moe-cache-mib / --moe-cache-cpu-share 仅对“专家驻留 CPU”有效；全 GPU（无 -ncmoe N>0 / -cmoe）时
+    # 这两个 flag 无缓存对象 → llama-server 报 "exiting due to model loading error"。无 CPU 专家时自动剔除。
+    if ("--moe-cache-mib" in cmd or "--moe-cache-cpu-share" in cmd) and not _has_cpu_experts(cmd):
+        _drop = {"--moe-cache-mib", "--moe-cache-cpu-share"}
+        i = 0
+        while i < len(cmd):
+            if cmd[i] in _drop:
+                del cmd[i:i + 2]        # 去 flag + 其值
+            else:
+                i += 1
+    # ik 引擎（纯 CPU）：剥离不支持的 -ngl/--agent/--cache-reuse
+    if _is_ik_binary(binary):
+        cmd = _strip_ik_flags(cmd)
     return cmd
 
 
@@ -591,6 +654,7 @@ def _find_vanilla_bin() -> str:
     return latest_vanilla_bin()
 VANILLA_BIN = _find_vanilla_bin()
 TOSH_BIN = "/Applications/ToshLLM.app/Contents/Resources/bin/llama-server"
+IK_BIN = "/Volumes/CT/ik/bin/llama-server"    # 第三引擎：ik_llama.cpp（纯 CPU AVX2，本机 35B MoE 最快 ~20 t/s）
 
 
 def pick_engine(st: dict, hw: Hardware, forced: str = "auto") -> tuple:
@@ -616,13 +680,16 @@ def pick_engine(st: dict, hw: Hardware, forced: str = "auto") -> tuple:
         if engine == "tosh":
             notes.append("但 ToshLLM 二进制缺失 → 回退 vanilla")
             engine = "vanilla"
-    if forced in ("vanilla", "tos"):
-        want = "tosh" if forced == "tos" else "vanilla"
+    forced = (forced or "auto").lower()
+    if forced in ("vanilla", "tos", "ik"):
+        want = {"vanilla": "vanilla", "tos": "tosh", "ik": "ik"}[forced]
         if want != engine:
-            notes.append(f"用户指定 → {want}")
+            notes.append(f"用户指定 → {want}" + ("（纯 CPU AVX2，本机 35B MoE 最快）" if want == "ik" else ""))
             engine = want
             if want == "tosh" and not tosh_ok:
                 notes.append("⚠ ToshLLM 二进制缺失")
+            if want == "ik" and not os.path.exists(IK_BIN):
+                notes.append(f"⚠ ik 二进制缺失（{IK_BIN}）")
     binary = binary_for(engine)
     if st.get("mmap_ok") is False:
         notes.append("模型在 NVMe/网络卷：mmap 会失败 → 整读 RAM（需 32GiB）")
@@ -630,7 +697,9 @@ def pick_engine(st: dict, hw: Hardware, forced: str = "auto") -> tuple:
 
 
 def binary_for(engine: str) -> str:
-    """tosh/auto(且 ToshLLM 存在) → ToshLLM 二进制；否则本地最高编号 llama-b*（自动探测）。"""
+    """ik → ik_llama.cpp 纯 CPU；tosh/auto(且 ToshLLM 存在) → ToshLLM；否则本地最高编号 llama-b*。"""
+    if engine == "ik":
+        return IK_BIN
     if engine in ("tosh", "auto") and os.path.exists(TOSH_BIN):
         return TOSH_BIN
     return VANILLA_BIN
@@ -702,11 +771,11 @@ def prefill(st: dict, hw: Hardware, kv_type: str = "q8_0") -> dict:
         "ctx": str(p.get("ctx", c)),
         "cache_type_k": p.get("kv_type", "q8_0"),
         "cache_type_v": p.get("kv_type", "q8_0"),
-        "flash_attn": "on" if st.get("is_moe") else "auto",
-        "threads": str(hw.physical_cores) if getattr(hw, "physical_cores", 0) else "auto",
+        "flash_attn": "on",          # 默认 on（11-22 主人定）：MoE 受益大，dense/GPU 有益，纯 CPU 上是 no-op 无害
+        "threads": "8",          # 本机 -t8 最优（i5 6P/12T；-t12 超订掉速）
         "batch": _batch,
         "ubatch": _ubatch,
-        "cache_ram": "2048",
+        "cache_ram": "8192",     # 长上下文前缀复用缓存上限（MiB，是上限非预占）
         "cpu_moe": "off",
         "agent": "on",
         "jinja": "on",
@@ -718,9 +787,6 @@ def prefill(st: dict, hw: Hardware, kv_type: str = "q8_0") -> dict:
         mib = _moe_cache_mib_from_hints(p.get("hints"))
         if mib:
             pre["moe_cache_mib"] = mib
-            # vanilla：配 moe-cache-cpu-share 0.5（一半专家走 CPU share）
-            # ToshLLM 无此旗标，build_command 会自动省略
-            pre["moe_cache_cpu_share"] = "0.5"
     else:
         ngl = p.get("n_gpu_layers", 0)
         if ngl > 0:
@@ -734,7 +800,7 @@ def prefill(st: dict, hw: Hardware, kv_type: str = "q8_0") -> dict:
 
 if __name__ == "__main__":
     import gguf_fast, os, glob
-    M = "/Volumes/CT-nvme/llama-bin-win-vulkan-x64/models"
+    M = "/Volumes/CT/models"
     hw = detect_hardware()
     tosh_ok = os.path.exists(TOSH_BIN)
     print(f"HW: {hw.cpu_brand} | {hw.ram_gb:.0f}GiB | "
