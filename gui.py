@@ -2,10 +2,11 @@
 """llama-shell GUI — 轻量原生 Tkinter。
 
 功能：
-  * 模型库浏览（/Volumes/CT-nvme/.../models 下 .gguf，后台解析，不卡 UI）
+  * 模型库浏览（/Volumes/CT/.../models 下 .gguf，后台解析，不卡 UI）
   * 选中模型 → 自动推荐推理参数（移植 ToshLLM 启发式，recommend.py）
-  * 双引擎：vanilla（自动探测 bin/llama-b* 最高编号）/ ToshLLM（自动或手动选；MoE 自动走 tosh）
+  * 三引擎：vanilla（自动探测 bin/llama-b* 最高编号）/ ToshLLM（Metal GPU）/ ik（ik_llama.cpp 纯 CPU，本机 35B MoE 最快；初始默认）
   * 生成后端命令、一键运行、实时日志、/health 就绪指示、测速
+  * llama.cpp 联网升级：查 GitHub 最新/稳定 → 下载到 bin/llama-bNNNN/ → vanilla_bin 指向新版
   * 停止
 
 零第三方 GUI 依赖（仅标准库 tkinter + 本目录 recommend/gguf_fast）。
@@ -19,8 +20,9 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE)
 import gguf_fast, recommend  # noqa: E402
 
-MODELS_DIR_DEFAULT = "/Volumes/CT-nvme/llama-bin-win-vulkan-x64/models"
+MODELS_DIR_DEFAULT = "/Volumes/CT/models"
 TOSH_BIN_DEFAULT = "/Applications/ToshLLM.app/Contents/Resources/bin/llama-server"
+IK_BIN_DEFAULT = "/Volumes/CT/ik/bin/llama-server"   # 第三引擎 ik_llama.cpp（纯 CPU AVX2）
 # 系统默认 vanilla llama-server 探测链：
 # ① 系统 PATH（which llama-server，conda/brew/源码安装都受益）
 # ② 本地兜底 bin/llama-b*/llama-server 中编号最高者（PATH 里没有才用；
@@ -33,7 +35,7 @@ def _find_default_llama_server() -> str:
         return p
     return VANILLA_BIN_FALLBACK
 VANILLA_BIN_DEFAULT = _find_default_llama_server()
-SKIP = ("mmproj", "clip", "whisper", "mtp")   # mtp=独立 MTP draft 文件，不进主模型库
+SKIP = ("mmproj", "clip", "whisper", "mtp", "lora")   # mtp=独立 MTP draft / lora=LoRA 适配器，均不进主模型库
 
 # 配置文件（模型库路径、引擎路径等）
 import json as _json
@@ -59,11 +61,12 @@ _cfg = _load_config()
 MODELS_DIR = _cfg.get("models_dir", MODELS_DIR_DEFAULT)
 VANILLA_ABS = _cfg.get("vanilla_bin", os.path.abspath(VANILLA_BIN_DEFAULT))
 TOSH_ABS = _cfg.get("tosh_bin", TOSH_BIN_DEFAULT)
+IK_ABS = _cfg.get("ik_bin", IK_BIN_DEFAULT)   # 第三引擎 ik_llama.cpp（纯 CPU AVX2）
 STATE_FILE = os.path.join(BASE, "gui_state.json")   # 按模型持久化参数面板/覆盖/引擎
 PRESET_FILE = os.path.join(BASE, "gui_presets.json")  # 命名预设（可跨模型复用）
 
 # 允许推荐计划写入"下拉表之外的具体数字"的项 → 用 Combobox（可下拉 + 手动输入）
-FREE_EDIT_KEYS = {"ngl", "threads", "spec_draft_model", "spec_draft_n_max", "spec_type", "mmproj", "mmproj_device"}
+FREE_EDIT_KEYS = {"ngl", "threads", "spec_draft_model", "spec_draft_n_max", "spec_type", "mmproj", "mmproj_device", "lora"}
 
 def _build_mtp_cands(models_dir: str) -> tuple:
     """返回 (MTP_CANDS, MTP_DISPLAY, MTP_MAP)。
@@ -94,9 +97,26 @@ def _build_mmproj_cands(models_dir: str) -> tuple:
 
 # 模块级初始候选（基于配置目录），GUI 切换目录后动态更新
 MTP_CANDS, MTP_DISPLAY, MTP_MAP = _build_mtp_cands(MODELS_DIR)
+def _build_lora_cands(models_dir: str) -> tuple:
+    """LoRA 适配器文件自动识别（同 MTP）：文件名含 'lora'（大小写不敏感，排除 mmproj）。
+    返回 (LORA_CANDS, LORA_DISPLAY, LORA_MAP)；default/off → 空串（省略 --lora）。"""
+    empty_map = {"default": "", "off": ""}
+    if not os.path.isdir(models_dir):
+        return [], ["off"], empty_map
+    cands = sorted(os.path.join(models_dir, b) for b in os.listdir(models_dir)
+                   if b.lower().endswith(".gguf") and not b.startswith(".")
+                   and "lora" in b.lower() and "mmproj" not in b.lower())
+    l_map = {os.path.basename(p)[:30]: p for p in cands}
+    l_map["default"] = ""
+    l_map["off"] = ""
+    return cands, ["off"] + [os.path.basename(p)[:30] for p in cands], l_map
+
 MMPROJ_CANDS, MMPROJ_DISPLAY, MMPROJ_MAP = _build_mmproj_cands(MODELS_DIR)
+LORA_CANDS, LORA_DISPLAY, LORA_MAP = _build_lora_cands(MODELS_DIR)
 
 def binary_for(engine: str) -> str:
+    if engine == "ik":
+        return IK_ABS
     return TOSH_ABS if engine == "tosh" else VANILLA_ABS
 
 
@@ -161,6 +181,383 @@ def scan_models(models_dir: str = None) -> list:
     return out
 
 
+# ---------------- llama.cpp 联网升级（11-19） ----------------
+# 2026-11 起 llama.cpp 发版结构（本机实测 b12541）：
+#   * 夜标签 bXXXX 携带各平台预编译件：llama-bXXXX-bin-macos-{x64,arm64}.tar.gz
+#     / llama-bXXXX-bin-win-cpu-{x64,arm64}.zip（tar 内含 llama-bXXXX/ 顶层目录，
+#     dylib 版本链为相对符号链接 → 解包必须保留 symlink，py3.12 用 filter="data"）
+#   * semver 发布（v1.0.0）无二进制，assets 里的 nightly-tag.txt 指向「当前稳定」构建号
+# 升级流：查 GitHub → 下到 bin/llama-bXXXX/ → 校验 --version → 配置 vanilla_bin 指向新版
+#         → 轮次删除旧版（只留最近 1 个旧版，正在运行的版本不删）。
+GH_API = "https://api.github.com/repos/ggml-org/llama.cpp"
+
+
+def _plat_arch() -> tuple:
+    """返回 (os_name, arch)：darwin→x64/arm64，win32→x64/arm64，其他平台 (None, None)
+    （本工具暂只服务 macOS/Windows 双端）。"""
+    import platform as _pf
+    if sys.platform == "darwin":
+        return "darwin", ("x64" if _pf.machine() in ("x86_64", "amd64") else "arm64")
+    if sys.platform == "win32":
+        return "win32", ("x64" if _pf.machine() in ("AMD64", "x86_64") else "arm64")
+    return None, None
+
+
+def _gh_get(url: str, timeout: int = 30, raw: bool = False):
+    """GitHub API / 下载资源读取（urllib 零依赖；必须带 UA，否则 API 403）。"""
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "llama-shell/upgrade",
+                     "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = r.read()
+    return data if raw else json.loads(data)
+
+
+def platform_asset(release: dict, os_name: str, arch: str):
+    """在单个 release（含 assets 列表）里找本平台预编译件。
+    返回 (build_num, download_url)；没有匹配资产返回 None。"""
+    tag = str(release.get("tag_name", ""))
+    m = re.search(r"b(\d+)", tag)
+    if not m:
+        return None
+    b = m.group(1)
+    if os_name == "darwin":
+        want = f"llama-b{b}-bin-macos-{arch}.tar.gz"
+    elif os_name == "win32":
+        want = f"llama-b{b}-bin-win-cpu-{arch}.zip"
+    else:
+        return None
+    for a in release.get("assets", []):
+        if a.get("name") == want:
+            return int(b), a["browser_download_url"]
+    return None
+
+
+def local_llama_builds(bindir: str = None) -> list:
+    """本地 bin/llama-bNNNN 目录清单（含 llama-server 的才计），(build_num, 目录) 降序。"""
+    bindir = bindir or os.path.join(BASE, "bin")
+    out = []
+    if os.path.isdir(bindir):
+        for d in os.listdir(bindir):
+            m = re.match(r"^llama-b(\d+)$", d)
+            if m and os.path.isfile(os.path.join(bindir, d, "llama-server")):
+                out.append((int(m.group(1)), os.path.join(bindir, d)))
+    return sorted(out, reverse=True)
+
+
+def current_vanilla_num(cfg: dict = None) -> tuple:
+    """当前 vanilla 引擎的 build 号：优先解析配置 vanilla_bin 路径里的 b(\\d+)，
+    其次本地 bin/ 最高号；都没有 → (None, "")。返回 (num, 来源路径)。"""
+    if cfg is None:
+        cfg = _load_config()
+    p = (cfg.get("vanilla_bin") or "").strip()
+    if p:
+        m = re.search(r"b(\d+)", p)
+        if m:
+            return int(m.group(1)), p
+    builds = local_llama_builds()
+    if builds:
+        return builds[0][0], os.path.join(builds[0][1], "llama-server")
+    return None, ""
+
+
+def upgrade_check() -> dict:
+    """联网查 GitHub：最近有本平台预编译件的 release（=最新）+ 稳定指针 + 本地现值。
+    稳定指针两级：① releases/latest 自身带本平台二进制（semver 发布直出二进制的形态）；
+    ② 其 nightly-tag.txt 指向的稳定构建号（v1.0.0 时代形态，11-19 实测 b12359）。
+    返回 {cur_num, cur_src, latest_num, latest_url, stable_num, stable_url}；查不到抛 RuntimeError。"""
+    os_name, arch = _plat_arch()
+    if os_name is None:
+        raise RuntimeError(f"平台 {sys.platform} 无预编译件选择逻辑（仅支持 macOS/Windows）")
+    rels = _gh_get(f"{GH_API}/releases?per_page=50")
+    latest = None
+    for r in rels:
+        pa = platform_asset(r, os_name, arch)
+        if pa:
+            latest = pa
+            break
+    if not latest:
+        raise RuntimeError("GitHub 最近 50 个 release 均无本平台预编译件，无法自动升级")
+    latest_num, latest_url = latest
+    # 稳定指针（可选，失败不影响「最新」升级）
+    stable_num, stable_url = None, None
+    try:
+        lat = _gh_get(f"{GH_API}/releases/latest")
+        pa = platform_asset(lat, os_name, arch)
+        if pa:
+            stable_num, stable_url = pa
+        else:
+            for a in lat.get("assets", []):
+                if a.get("name") == "nightly-tag.txt":
+                    txt = _gh_get(a["browser_download_url"], raw=True).decode("utf-8", "ignore")
+                    m = re.search(r"b(\d+)", txt)
+                    if m:
+                        stable_num = int(m.group(1))
+                        for r in rels:
+                            if r.get("tag_name") and m.group(0) in r["tag_name"]:
+                                pa2 = platform_asset(r, os_name, arch)
+                                if pa2:
+                                    stable_url = pa2[1]
+                                break
+                        if not stable_url:
+                            # 稳定构建比 50 个夜标签更旧（超出列表窗口）→ 按 tag 定向查
+                            st_rel = _gh_get(f"{GH_API}/releases/tags/{m.group(0)}")
+                            pa2 = platform_asset(st_rel, os_name, arch)
+                            if pa2:
+                                stable_url = pa2[1]
+    except Exception:
+        pass
+    cur_num, cur_src = current_vanilla_num()
+    return {"cur_num": cur_num, "cur_src": cur_src,
+            "latest_num": latest_num, "latest_url": latest_url,
+            "stable_num": stable_num, "stable_url": stable_url}
+
+
+def _http_download(url: str, dest: str, progress=None) -> str:
+    """流式下载到 dest（256KB 分块；progress(pct, got, total) 可选回调）。失败抛异常。"""
+    req = urllib.request.Request(url, headers={"User-Agent": "llama-shell/upgrade"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        total = int(r.headers.get("Content-Length") or 0)
+        got, last = 0, -1
+        with open(dest, "wb") as f:
+            while True:
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                got += len(chunk)
+                if total and progress:
+                    pct = got * 100 // total
+                    if pct >= 100 or pct >= last + 20:
+                        last = pct
+                        progress(pct, got, total)
+    return dest
+
+
+def rotate_old_builds(keep_num: int, running_bin: str = None, bindir: str = None) -> list:
+    """安装 keep_num 后的轮次删除：保留 新版 + 最近 1 个旧版，其余 bin/llama-bNNNN 删掉。
+    running_bin（正在运行的引擎二进制）落在待删目录内时保留该目录（不删在用版本）。
+    返回实际删除的目录路径列表。"""
+    import shutil as _sh
+    bindir = bindir or os.path.join(BASE, "bin")
+    builds = [n for n, _ in local_llama_builds(bindir)]
+    olds = [n for n in builds if n != keep_num]   # 降序
+    drop = [n for n in olds[1:]]                   # 最近 1 个旧版=olds[0]，其余删
+    dropped = []
+    for n in drop:
+        p = os.path.join(bindir, f"llama-b{n}")
+        if running_bin and os.path.abspath(running_bin).startswith(p + os.sep):
+            continue
+        _sh.rmtree(p, ignore_errors=True)
+        dropped.append(p)
+    return dropped
+
+
+# ================= 文生图（T2I）页 模块级工具 =================
+SDCLI_DEFAULT = "/Applications/ToshLLM.app/Contents/Resources/bin-image/sd-cli"
+TOSHLLM_PLIST = "/Users/dx/Library/Preferences/dev.engel.toshllm.plist"
+IMAGE_MODELS_DIR_DEFAULT = "/Volumes/CT/models/image"
+IMAGE_OUT_DIR = os.path.join(BASE, "img_out")   # 生成图默认落盘（预览区指向这里）
+IMAGE_ASPECTS = ["16:9", "1:1", "9:16", "3:2", "4:3", "4:5", "5:4"]
+IMAGE_RES = ["768", "512", "1024", "1536", "2048"]
+IMAGE_CFG = ["default", "1.0", "1.1", "1.5", "2.0", "3.5", "6.5", "7.0"]
+IMAGE_STEPS = ["default", "4", "8", "12", "16", "24", "32", "50"]
+IMAGE_SEEDS = ["default", "-1", "42", "1234", "777"]
+IMAGE_SAMPLERS = ["default", "euler", "euler_a", "heun", "dpm2", "dpm++2s_a", "dpm++2m"]
+IMAGE_FMTS = ["png", "jpg", "webp"]
+# 文生图引擎候选（图引擎=sd-cli；预留=空/其他）+ 引擎默认
+IMG_ENGINE_DEFAULT = SDCLI_DEFAULT
+IMG_RESERVE_DEFAULT = TOSH_BIN_DEFAULT
+
+def _aspect_wh(aspect: str, base: int) -> tuple:
+    """宽高比 × 基础尺寸(短边) → (宽, 高)；长边=base，取 8 的倍数（sd-cli 要求）。"""
+    try:
+        a, b = str(aspect).split(":"); a, b = float(a), float(b)
+        if a <= 0 or b <= 0:
+            return int(base), int(base)
+    except Exception:
+        return int(base), int(base)
+    base = int(base)
+    if a >= b:                       # 横或方：宽=base
+        w, h = base, int(round(base * b / a))
+    else:                            # 竖：高=base
+        h, w = base, int(round(base * a / b))
+    w, h = max(8, w // 8 * 8), max(8, h // 8 * 8)
+    return w, h
+
+def load_imagen_instances() -> list:
+    """读 toshllm plist 的 imagenInstances（JSON，plist 里存为 bytes）；失败返回 []。"""
+    import plistlib
+    try:
+        with open(TOSHLLM_PLIST, "rb") as f:
+            d = plistlib.load(f)
+        raw = d.get("imagenInstances", "")
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", "ignore")
+        return json.loads(raw) if raw else []
+    except Exception:
+        return []
+
+def _norm(mpath: str) -> str:
+    return (mpath or "").replace("\\", "").strip()
+
+def imagen_prefill(model_basename: str) -> dict:
+    """按模型 gguf basename 匹配 plist 实例 → 返回 {cfg,aspect,res,steps,seed,format,prompt,neg}。"""
+    for it in load_imagen_instances():
+        if os.path.basename(_norm(it.get("customModelPath"))) == model_basename:
+            return {
+                "cfg": it.get("customCfg"), "aspect": it.get("aspect"),
+                "res": it.get("baseSize"), "steps": it.get("steps"),
+                "seed": it.get("seed"), "format": it.get("format"),
+                "prompt": it.get("prompt"), "neg": it.get("negativePrompt"),
+            }
+    return {}
+
+def _pick_encoder(bundle_dir: str, common_dir: str) -> str:
+    """从 common/ 里挑文本编码器：优先文件名含 bundle 主名 token，其次 Qwen3-4B，再次最大。"""
+    if not os.path.isdir(common_dir):
+        return ""
+    encs = [f for f in os.listdir(common_dir)
+            if f.endswith(".gguf") and not f.lower().startswith(("clip", "t5"))]
+    if not encs:
+        return ""
+    token = bundle_dir.lower().replace("-", "_")
+    for e in encs:
+        if token in e.lower().replace("-", "_"):
+            return os.path.join(common_dir, e)
+    for e in encs:
+        if ("Qwen3-4B" in e) or ("Qwen3VL-4B" in e):
+            return os.path.join(common_dir, e)
+    encs.sort(key=lambda f: -os.path.getsize(os.path.join(common_dir, f)))
+    return os.path.join(common_dir, encs[0])
+
+def scan_image_models(image_dir: str) -> list:
+    """列出 image 目录下的可用文生图模型（子目录含非 .part 的扩散 .gguf）。
+    每条目 {name, dir, model, model_variants, encoder, encoders, vae, vae_cands, loras,
+            edit_capable, prefill}。编码器/VAE 优先取模型目录内同名文件（自包含布局），
+    回退 common/ 池（旧布局兼容）。edit_capable：MiniMax-H3-Image 具备图改图。"""
+    out = []
+    if not os.path.isdir(image_dir):
+        return out
+    common = os.path.join(image_dir, "common")
+    loras = os.path.join(image_dir, "loras")
+    _ENC_PREFIX = ("qwen", "clip", "t5")    # 编码器/视觉前缀（非扩散）
+    for d in sorted(os.listdir(image_dir)):
+        if d in ("common", "loras", "imagen", "hub", "xet") or d.startswith("."):
+            continue
+        mdir = os.path.join(image_dir, d)
+        if not os.path.isdir(mdir):
+            continue
+        allf = os.listdir(mdir)
+        # 扩散 gguf：排除编码器前缀 + .part；多量化选一个（优先 Q4，其次体积最小=快）
+        ggufs = [f for f in allf
+                 if f.endswith(".gguf") and not f.endswith(".part")
+                 and not f.startswith("._")
+                 and not f.lower().startswith(_ENC_PREFIX)]
+        if not ggufs:
+            continue
+        ggufs.sort(key=lambda f: (0 if "Q4" in f else 1, os.path.getsize(os.path.join(mdir, f))))
+        model_base = ggufs[0]
+        mb = os.path.splitext(model_base)[0]
+        mb = re.sub(r"-Q[0-9A-Za-z_]+$", "", mb)          # 去量化后缀 → 显示名
+        disp = mb.replace("_pruned", "").replace("_", " ")
+        # 编码器：本目录内（自包含）优先，回退 common/ 池
+        enc_local = [os.path.join(mdir, f) for f in sorted(allf)
+                     if f.lower().startswith(_ENC_PREFIX) and f.endswith(".gguf")
+                     and not f.endswith(".part") and not f.startswith("._")]
+        if enc_local:
+            encs, encoder = enc_local, enc_local[0]
+        else:
+            encs = ([os.path.join(common, f) for f in sorted(os.listdir(common))
+                     if f.endswith(".gguf") and not f.lower().startswith(("clip", "t5"))]
+                    if os.path.isdir(common) else [])
+            encoder = _pick_encoder(d, common)
+        # VAE：本目录内 .safetensors 优先（MiniMax 官方大 VAE / z-image ae.safetensors），回退 common/
+        vae_local = [os.path.join(mdir, f) for f in sorted(allf)
+                     if f.endswith(".safetensors") and not f.startswith("._")]
+        if vae_local:
+            vaes, vae = vae_local, vae_local[0]
+        else:
+            c_vae = os.path.join(common, "ae.safetensors")
+            vaes = ([c_vae] if os.path.isfile(c_vae) else
+                    ([os.path.join(common, f) for f in sorted(os.listdir(common))
+                      if f.endswith(".safetensors")] if os.path.isdir(common) else []))
+            vae = vaes[0] if vaes else ""
+        entry = {
+            "name": disp,
+            "dir": mdir,
+            "model": os.path.join(mdir, model_base),
+            "model_variants": [os.path.join(mdir, g) for g in ggufs],
+            "encoder": encoder,
+            "encoders": encs,
+            "vae": vae,
+            "vae_cands": vaes,
+            "loras": loras if os.path.isdir(loras) else "",
+            "edit_capable": "minimax" in d.lower(),   # MiniMax-H3-Image 支持图改图（-r 参考图）
+        }
+        entry["prefill"] = imagen_prefill(model_base)
+        out.append(entry)
+    return out
+
+def list_loras(lora_dir: str) -> list:
+    """列 lora 目录下可用的 LoRA（.safetensors/.gguf，非 .part），返回文件名主名（按名序）。"""
+    if not lora_dir or not os.path.isdir(lora_dir):
+        return []
+    out = []
+    for f in sorted(os.listdir(lora_dir)):
+        if f.endswith((".safetensors", ".gguf")) and not f.endswith(".part"):
+            out.append(os.path.splitext(f)[0])
+    return out
+
+def build_image_command(model: dict, p: dict, out_dir: str, img_engine: str,
+                        offload: bool = False):
+    """组 sd-cli 文生图命令。model=scan_image_models 条目；p=面板 T2I 参数 dict。
+    返回 (cmd_list, out_file_pattern)。"""
+    res = p.get("res", "1024")
+    try:
+        base = int(res)
+    except (ValueError, TypeError):
+        base = 1024
+    w, h = _aspect_wh(p.get("aspect", "1:1"), base)
+    fmt = (str(p.get("format", "png") or "png").strip() or "png")
+    steps = str(p.get("steps", "16") or "16")
+    cfg = str(p.get("cfg") or "1.1")
+    seed = str(p.get("seed", "-1") or "-1")
+    prompt = str(p.get("prompt") or "").strip()
+    neg = str(p.get("neg") or "").strip()
+    os.makedirs(out_dir, exist_ok=True)
+    ts = time.strftime("%H%M%S")
+    out = os.path.join(out_dir, f"toshi_{ts}_%d.{fmt}")
+    cmd = [img_engine,
+           "--diffusion-model", model.get("model", ""),
+           "--llm", model.get("encoder", ""),
+           "--vae", model.get("vae", ""),
+           "--diffusion-fa", "--vae-tiling", "--params-backend", "te=cpu",
+           "-W", str(w), "-H", str(h),
+           "--steps", steps, "--cfg-scale", cfg, "--seed", seed,
+           "-o", out]
+    sam = str(p.get("sampler", "") or "").strip()
+    if sam and sam != "default":
+        cmd += ["--sampling-method", sam]
+    if offload:
+        cmd.append("--offload-to-cpu")
+    if str(p.get("lora_dir") or "").strip():
+        cmd += ["--lora-model-dir", str(p["lora_dir"]).strip()]
+    # 图改图（仅 edit_capable 模型，MiniMax-H3-Image 走 Ref2VA）：参考图 -r + 改图强度（非 default 才传）。
+    # 注：本 build 的 --sigmas 只接受逗号分隔值、无 "minimax-h3-image" 命名曲线 → 不传 --sigmas，走默认调度。
+    ref = str(p.get("ref") or "").strip()
+    strength = str(p.get("strength") or "default").strip()
+    if ref and p.get("edit_capable"):
+        cmd += ["-r", ref]
+        if strength not in ("", "default"):
+            cmd += ["--strength", strength]
+    if prompt:
+        cmd += ["-p", prompt]
+    if neg:
+        cmd += ["-n", neg]
+    return cmd, out
+
+
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -171,17 +568,30 @@ class App:
         self._dynamic_moe_used = False
         self._auto_retried = False
         self._last_cmd = ""
+        self._upgrading = False     # llama.cpp 联网升级进行中（查/下载/安装）
+        self._running_bin = None    # 正在运行引擎的二进制路径（轮次删除旧版时保护在用版本）
         self.hw = recommend.detect_hardware()
         self.st_cache = {}      # path -> st
         self.selected = None    # 当前 st
         self._restoring = False # 恢复模型参数期间抑制保存
         self._mem_total = None  # sysctl hw.memsize 缓存（硬件负载面板用）
         self.models_dir = MODELS_DIR  # 当前模型库路径（可配置）
+        self._text_models_dir = MODELS_DIR          # 文字页模型库目录（切页独立记忆，防 image 页残留污染）
+        self._image_models_dir = IMAGE_MODELS_DIR_DEFAULT  # 图片页模型库目录
         self._closing = False         # 关闭窗口时置 True，阻止 after 回调再入主循环
         self._poll_id = None         # 80ms 日志轮询定时器句柄
         self._hw_tick_id = None      # 2s 硬件负载定时器句柄
         self.widgets = {}       # key -> 控件（Combobox/OptionMenu，用于动态更新候选值）
         self.param_defaults = {}  # key -> 全局默认值
+        # ---- 文生图（T2I）页状态 ----
+        self.page = "text"       # "text"（llama 文字页）| "image"（sd-cli 文生图页）
+        self.ipv = {}            # T2I 参数 StringVar（模型/vae/编码器/宽高比/分辨率/cfg/步数/种子/格式）
+        self.iwidgets = {}       # T2I 参数控件（与文字页 self.widgets 隔离，避免 37-param 门误伤）
+        self.itext = {}          # T2I 提示词/负面提示词 Text 控件
+        self._img_model = None   # 当前选中的文生图模型条目（scan_image_models 元素）
+        self._rowcfg = {}        # frame -> pack kwargs（切页时按序重 pack）
+        self._active_img = None  # 最近一次生成的图片路径（预览区显示）
+        self.img_out_dir = IMAGE_OUT_DIR
         self._build()
         self._refresh_hw_bar()
         self._refresh_engbar()   # 启动时把配置里的引擎路径回显到 engbar（含「自动探测」提示）
@@ -240,7 +650,7 @@ class App:
     # ---------------- UI ----------------
     def _build(self):
         root = self.root
-        root.title("llama-shell · 模型库 + 参数推荐 + 双引擎")
+        root.title("llama-shell · 模型库 + 参数推荐 + 三引擎")
         # 初始显示框不硬编码：_build 末尾按内容需求尺寸收紧，
         # 使底边框=「后端命令」框下沿再下移 6 行小字（Menlo 11，见 _fit_frame）、右边框紧贴 ③ 参数窗右沿（见 _fit_frame）
         # 窗口关闭协议：先清理端口/状态，再销毁（防 macOS Tk 死锁）
@@ -260,27 +670,58 @@ class App:
                                 font=("Menlo", 12), relief="flat")
         self.status.config(text="就绪")
         self.status.pack(side="right", fill="x", expand=False)
+        # 导航切页：文字 / 图片（11-20 新增；先 pack 图片→贴 status 左侧，再 pack 文字→在图片左侧，
+        # 使从左到右为「…引擎信息 | 文字 | 图片」）
+        self._nav_img_btn = ttk.Button(topbar, text="图片", width=4,
+                                       command=lambda: self._switch_page("image"))
+        self._nav_text_btn = ttk.Button(topbar, text="文字", width=4,
+                                        command=lambda: self._switch_page("text"))
+        self._nav_img_btn.pack(side="right")
+        self._nav_text_btn.pack(side="right")
         topbar.pack(fill="x")
 
-        # 引擎路径配置条
+        # 引擎路径配置条（文字页：vanilla / tosh / ik 三引擎各带路径控件；图片页换 img_engbar）
         engbar = ttk.Frame(root)
         engbar.pack(fill="x", padx=8, pady=(0, 2))
+        self.engbar = engbar
+        self._track_row(engbar, fill="x", padx=8, pady=(0, 2))
         ttk.Label(engbar, text="vanilla:", width=8, anchor="w").pack(side="left")
         self.vanilla_var = tk.StringVar(value=VANILLA_ABS)
         ttk.Entry(engbar, textvariable=self.vanilla_var).pack(side="left", fill="x", expand=True, padx=(0, 2))
         ttk.Button(engbar, text="…", width=3,
                    command=lambda: self._browse_engine("vanilla")).pack(side="left", padx=(0, 6))
-        ttk.Label(engbar, text="tosh:", width=8, anchor="w").pack(side="left")
+        ttk.Label(engbar, text="tosh:", width=6, anchor="w").pack(side="left")
         self.tosh_var = tk.StringVar(value=TOSH_ABS)
         ttk.Entry(engbar, textvariable=self.tosh_var).pack(side="left", fill="x", expand=True, padx=(0, 2))
         ttk.Button(engbar, text="…", width=3,
                    command=lambda: self._browse_engine("tosh")).pack(side="left", padx=(0, 6))
+        ttk.Label(engbar, text="ik:", width=5, anchor="w").pack(side="left")
+        self.ik_var = tk.StringVar(value=IK_ABS)
+        ttk.Entry(engbar, textvariable=self.ik_var).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        ttk.Button(engbar, text="…", width=3,
+                   command=lambda: self._browse_engine("ik")).pack(side="left", padx=(0, 6))
         ttk.Button(engbar, text="应用", width=5,
                    command=self._apply_engbar).pack(side="left")
+
+        # llama.cpp 联网升级行（11-19）：查 GitHub 最新/稳定 → 下载到 bin/llama-bNNNN/
+        # → 配置 vanilla_bin 指向新版（服务即指向新版本）；轮次删除旧版只留最近 1 个。
+        upgbar = ttk.Frame(root)
+        upgbar.pack(fill="x", padx=8, pady=(0, 2))
+        self.upgbar = upgbar
+        self._track_row(upgbar, fill="x", padx=8, pady=(0, 2))
+        ttk.Label(upgbar, text="llama 升级:", width=11, anchor="w").pack(side="left")
+        self.up_ver_lbl = tk.Label(upgbar, text="未检查", anchor="w", padx=6,
+                                    bg="#e8edf5", fg="#16202e",
+                                    font=("Menlo", 11), relief="flat")
+        self.up_ver_lbl.pack(side="left", fill="x", expand=True)
+        self.upg_btn = ttk.Button(upgbar, text="检查并升级", width=12,
+                                  command=self._on_upgrade_click)
+        self.upg_btn.pack(side="left", padx=(0, 4))
 
         # 模型库路径配置条
         dirbar = ttk.Frame(root)
         dirbar.pack(fill="x", padx=8, pady=(0, 2))
+        self.dirbar = dirbar      # 顶层引擎条（engbar/upgbar/img_engbar）切页归位锚点
         ttk.Label(dirbar, text="模型库:", width=8, anchor="w").pack(side="left")
         self.dir_var = tk.StringVar(value=self.models_dir)
         dir_entry = ttk.Entry(dirbar, textvariable=self.dir_var)
@@ -295,6 +736,7 @@ class App:
         # 致下拉截断；540 时右栏≈876 ≥ 852，三区完整显示。树列合计 470+滚动条，540 够。
         mid.grid_columnconfigure(0, minsize=540)
         mid.grid_columnconfigure(1, weight=1)
+        mid.grid_rowconfigure(0, weight=1)   # 网格行撑满 mid 高 → 图片页参数区(fill/expand)填满、无底部留白
 
         # 左列：模型库 + 日志
         leftcol = ttk.Frame(mid, width=540)
@@ -302,6 +744,7 @@ class App:
         leftcol.pack_propagate(False)
 
         left = ttk.LabelFrame(leftcol, text=" 模型库列表 ")
+        self.left = left             # 切页调模型库行数：图片页 5 行（给预览区让位）、文字页 10 行铺满
         left.pack(side="top", fill="both", expand=True)
         cols = ("name", "b", "kind", "gb", "layer")
         self.tree = ttk.Treeview(left, columns=cols, show="headings", height=10)
@@ -323,9 +766,11 @@ class App:
         vsb.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._on_select())
 
-        # 日志：最底部固定
+        # 日志：最底部固定（文字页；图片页同槽换图像预览区 img_previewf）
         logf = ttk.LabelFrame(leftcol, text=" 日志 ")
         logf.pack(side="bottom", fill="both", pady=(4, 0))
+        self.logf = logf
+        self._track_row(logf, side="bottom", fill="both", pady=(4, 0))
         log_body = ttk.Frame(logf)
         log_body.pack(fill="both", expand=True, padx=4, pady=4)
         self.log = tk.Text(log_body, height=32, state="disabled",
@@ -339,13 +784,15 @@ class App:
         right = ttk.Frame(mid)
         right.grid(row=0, column=1, sticky="nsew", padx=4)
 
-        # ① 引擎行
+        # ① 引擎行（文字页：auto/vanilla/tosh + 端口/Host/模式；图片页换 f_eng_img）
         f_eng = ttk.Frame(right)
         f_eng.pack(fill="x")
+        self.f_eng = f_eng
+        self._track_row(f_eng, fill="x")
         ttk.Label(f_eng, text="引擎").pack(side="left", padx=(0, 4))
-        self.engine_var = tk.StringVar(value="auto")
+        self.engine_var = tk.StringVar(value="ik")   # 初始默认 = ik（第三引擎，纯 CPU 本机最快）
         self.engine_var.trace_add("write", lambda *_: self._save_state_entry())
-        for v in ("auto", "vanilla", "tosh"):
+        for v in ("ik", "vanilla", "tosh"):
             ttk.Radiobutton(f_eng, text=v, variable=self.engine_var,
                             value=v, command=self._refresh_recommend).pack(side="left", padx=2)
         self.dm_var = tk.BooleanVar(value=False)
@@ -368,9 +815,11 @@ class App:
             ttk.Radiobutton(f_eng, text=t, variable=self.clear_mode_var,
                             value=v, command=self._refresh_recommend).pack(side="left", padx=2)
 
-        # ② 3 列参数网格（取值均已从 b12212 两个二进制 --help 实测确认）
+        # ② 3 列参数网格（取值均已从 b12212 两个二进制 --help 实测确认；文字页，图片页换 f_img）
         f_p = ttk.Frame(right)
         f_p.pack(fill="x", pady=2)
+        self.f_p = f_p
+        self._track_row(f_p, fill="x", pady=2)
         self.pv = {}
         hw = self.hw
         tdef = str(hw.physical_cores) if hw.physical_cores else "auto"
@@ -381,13 +830,11 @@ class App:
                 ("ngl", "ngl GPU层数 -ngl",
                  ["default", "auto", "0", "4", "8", "12", "16", "24", "32", "40", "48", "64", "96", "999"], "auto"),
                 ("threads", "threads -t",
-                 ["default", "auto", "4", "6", "8", "12"], tdef),
+                 ["default", "auto", "4", "6", "8", "12"], "8"),
                 ("cpu_moe", "cpu-moe",
                  ["default", "off", "on"], "off"),
                 ("moe_cache_mib", "moe-cache-mib",
                  ["default", "0", "512", "1024", "1536", "2048", "2560", "3072", "3584", "4096"], "0"),
-                ("moe_cache_cpu_share", "moe-cache-cpu-share",
-                 ["default", "0.0", "0.25", "0.5", "1.0"], "0.0"),
                 ("batch", "batch -b",
                  ["default", "256", "512", "1024", "2048", "4096"], "512"),
                 ("ubatch", "ubatch -ub",
@@ -414,8 +861,8 @@ class App:
                  ["default", "f16", "q8_0", "q5_1", "q5_0", "q4_0", "iq4_nl"], "q8_0"),
                 ("cache_type_v", "V量化 -ctv",
                  ["default", "f16", "q8_0", "q5_1", "q5_0", "q4_0", "iq4_nl"], "q8_0"),
-                ("spec_type", "MTP -st",
-                 ["default", "off", "draft-mtp", "draft-eagle3", "draft-simple", "ngram-simple", "ngram-cache"], "off"),
+                ("spec_type", "MTP/投机解码 -st",
+                 ["default", "off", "mtp", "ngram-simple", "ngram-cache"], "off"),
                 ("spec_draft_model", "MTP draft -md",
                  ["default", "off"] + MTP_DISPLAY[1:], "default"),
                 ("spec_draft_n_max", "MTP n-max",
@@ -424,10 +871,10 @@ class App:
                  ["default", "f16", "q8_0", "q5_1", "q5_0", "q4_0", "iq4_nl"], "q8_0"),
                 ("spec_draft_cache_type_v", "MTP draft V量化 -ctvd",
                  ["default", "f16", "q8_0", "q5_1", "q5_0", "q4_0", "iq4_nl"], "q8_0"),
-                ("cache_reuse", "cache-reuse",
-                 ["default", "0", "512", "2048", "4096"], "0"),
+                ("lora", "--lora LoRA 适配器（仅 vanilla）",
+                 ["default", "off"] + LORA_DISPLAY[1:], "default"),
                 ("cache_ram", "cache-ram -cram (MiB)",
-                 ["default", "1024", "2048", "3072", "4096", "6144", "7168", "8192"], "default"),
+                 ["default", "1024", "2048", "3072", "4096", "6144", "7168", "8192"], "8192"),
                 ("load_mode", "load-mode -lm",
                  ["default", "auto", "mmap", "mlock", "mmap+mlock", "none"], "auto"),
             ]),
@@ -451,11 +898,9 @@ class App:
                 ("repeat_last_n", "repeat-last-n (惩罚窗口)",
                  ["default", "64", "128", "256", "512"], "default"),
                 ("reasoning", "思考模式 reasoning",
-                 ["default", "auto", "on", "off"], "auto"),
+                 ["default", "auto", "on", "off"], "off"),
                 ("reasoning_effort", "reasoning-effort",
                  ["default", "minimal", "low", "medium", "high", "max"], "default"),
-                ("reasoning_format", "reasoning-format",
-                 ["default", "auto", "none", "deepseek", "deepseek-legacy"], "auto"),
                 ("jinja", "jinja",
                  ["default", "off", "on"], "on"),
             ]),
@@ -490,6 +935,7 @@ class App:
         # 预设 / 导出 / 导入 行
         f_ps = ttk.Frame(right)
         f_ps.pack(fill="x", pady=(2, 0))
+        self.f_ps = f_ps          # 切页归位锚：参数区（f_eng/f_p/f_eng_img/f_img）排在其上
         ttk.Label(f_ps, text="预设").pack(side="left", padx=(0, 4))
         self.preset_var = tk.StringVar()
         self.preset_combo = ttk.Combobox(f_ps, textvariable=self.preset_var,
@@ -508,6 +954,8 @@ class App:
         # ③ 自定义覆盖（用户输入的参数优先于上面面板；同名/别名自动去重）
         f_ovr = ttk.LabelFrame(right, text=" 自定义覆盖（用户参数优先；同名/别名自动去重，如 -c 覆盖 --ctx-size） ")
         f_ovr.pack(fill="x", pady=2)
+        self.f_ovr = f_ovr
+        self._track_row(f_ovr, fill="x", pady=2)
         self.ovr = tk.Text(f_ovr, height=2, wrap="word", font=("Menlo", 11))
         self.ovr.pack(fill="x", padx=4, pady=2)
         self.ovr.bind("<KeyRelease>", self._on_ovr_edit)
@@ -517,6 +965,7 @@ class App:
         # 运行/停止按钮：Canvas 自绘，钉在滚动区与硬件负载之间
         acts = ttk.Frame(right)
         acts.pack(fill="x", pady=(0, 0))
+        self.acts = acts          # 切页归位锚：自定义覆盖 f_ovr（文字专属）排在其上
 
         btn_w, btn_h = 150, 42
         self.run_cv = tk.Canvas(acts, width=btn_w, height=btn_h, highlightthickness=0, bd=0)
@@ -609,46 +1058,707 @@ class App:
         # 后端命令框（钉最底部）
         cmdbox = ttk.LabelFrame(right, text=" 后端命令 ")
         cmdbox.pack(fill="x")
+        self.cmdbox = cmdbox      # 右列参数区（f_eng/f_p/f_ovr/f_eng_img/f_img）切页归位锚点
         cmd_body = ttk.Frame(cmdbox)
         cmd_body.pack(fill="x", padx=4, pady=4)
-        self.cmd = tk.Text(cmd_body, height=6, wrap="word", font=("Menlo", 11))
+        self.cmd = tk.Text(cmd_body, height=7, wrap="word", font=("Menlo", 11))
         cmd_sb = ttk.Scrollbar(cmd_body, orient="vertical", command=self.cmd.yview)
         self.cmd.configure(yscrollcommand=cmd_sb.set)
         self.cmd.pack(side="left", fill="both", expand=True)
         cmd_sb.pack(side="right", fill="y")
         self.info = tk.Label(
             cmdbox, anchor="w", justify="left", fg="#c77700",
-            font=("Menlo", 10), wraplength=560)
+            font=("Menlo", 10), wraplength=560, height=6)
         self.info.pack(fill="x", padx=4, pady=(0, 4))
         self.info.config(text="（选择左侧模型以查看推荐参数）")
+        # 文生图（图片页）控件：初建后隐藏，切「图片」页时显示
+        self._build_image_page(root, leftcol, right)
+        self._set_page_visible("text")   # 初始 = 文字页
         # 初始框体收紧：底边框贴「后端命令」框下沿、右边框贴 ③ 参数窗右沿
         self._fit_frame()
 
     def _fit_frame(self):
         """把初始窗口收紧到内容需求尺寸：右沿=③参数窗右沿（最宽行），下沿=后端命令框下沿（右栏最末）。
-        左栏（树/日志）自身无固有高度（fill=both，reqheight=1），整栏被右栏 reqheight 驱动；
-        故取 root 的 reqwidth/reqheight 即恰好填满、无多余留白。用户后续仍可自由拉伸放大。
-        底边额外下移 6 行小字（Menlo 11，11-15 主人要求）：按当前 scaling 实时测行高，
-        避免硬编码像素在 Retina/不同缩放下失真。"""
+        高度由两个文本窗口显式行高决定（11-20 主人定）：后端命令 self.cmd=7 行、
+        引擎提示说明 self.info=6 行（二者已写进控件构造器，reqheight 自然含之），
+        故取 root 的 reqwidth/reqheight 即恰好填满、无多余留白；不再叠加 11-15 旧规的通用 +6 行小字。
+        左栏（树/日志）自身无固有高度（fill=both，reqheight=1），整栏被右栏 reqheight 驱动。用户后续仍可自由拉伸放大。"""
         root = self.root
         root.update_idletasks()
         w, h = root.winfo_reqwidth(), root.winfo_reqheight()
-        from tkinter import font as tkfont
-        h += 6 * tkfont.Font(root, family="Menlo", size=11).metrics("linespace")
         if w > 400 and h > 300:  # 防异常值；否则退回 1440x954
             root.geometry(f"{w}x{h}")
+            self._text_win_w, self._text_win_h = w, h
         else:
             root.geometry("1440x954")
+            self._text_win_w, self._text_win_h = 1440, 954
+
+    # ================= 文生图（图片页） =================
+    def _track_row(self, frame, **cfg):
+        self._rowcfg[frame] = cfg
+
+    def _build_image_page(self, root, leftcol, right):
+        """构建图片页专属控件（初建后由 _set_page_visible 控制显隐）。"""
+        self.img_cache = {}
+        # 图片页引擎条（第二行；文字页 engbar/upgbar 同槽）
+        img_engbar = ttk.Frame(root)
+        img_engbar.pack(fill="x", padx=8, pady=(0, 2))
+        self.img_engbar = img_engbar
+        self._track_row(img_engbar, fill="x", padx=8, pady=(0, 2))
+        cfg0 = _load_config()
+        self.img_engine_var = tk.StringVar(value=cfg0.get("image_bin") or IMG_ENGINE_DEFAULT)
+        ttk.Label(img_engbar, text="图引擎(sd-cli):", width=14, anchor="w").pack(side="left")
+        ttk.Entry(img_engbar, textvariable=self.img_engine_var).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        ttk.Button(img_engbar, text="…", width=3, command=self._browse_img_engine).pack(side="left", padx=(0, 6))
+        self.img_reserve_var = tk.StringVar(value=cfg0.get("reserve_bin") or IMG_RESERVE_DEFAULT)
+        ttk.Label(img_engbar, text="预留:", width=6, anchor="w").pack(side="left")
+        ttk.Entry(img_engbar, textvariable=self.img_reserve_var).pack(side="left", fill="x")
+        ttk.Button(img_engbar, text="应用", width=5, command=self._apply_img_engbar).pack(side="left", padx=(4, 0))
+
+        # 图片页 ① 引擎行（文生图引擎 / 预留第二引擎；无端口/Host/模式）
+        f_eng_img = ttk.Frame(right)
+        f_eng_img.pack(fill="x")
+        self.f_eng_img = f_eng_img
+        self._track_row(f_eng_img, fill="x")
+        ttk.Label(f_eng_img, text="引擎").pack(side="left", padx=(0, 4))
+        self.img_engvar = tk.StringVar(value="img")
+        for v, t in (("img", "文生图(sd-cli)"), ("reserve", "预留(第二引擎)")):
+            ttk.Radiobutton(f_eng_img, text=t, variable=self.img_engvar, value=v).pack(side="left", padx=2)
+
+        # ── 上块 f_img_top：① 模型/编码器/VAE/LoRA 目录（子列A） + ② 生成参数 + LoRA（子列B）
+        #    （取消原 ①②③ 三列并排；严格 2 块：上=文件+生成参数，下=提示词/负面）
+        # 外层不再起「① 模型定制 + ② 生成参数」标题——与 colA/colB 自带 ①/② 标题重复，故用普通 Frame
+        f_img_top = ttk.Frame(right)
+        f_img_top.pack(fill="x", pady=2, before=self.f_ps)
+        self.f_img_top = f_img_top
+        self._track_row(f_img_top, fill="x", pady=2)
+        # ①② 真等宽：两列各 50%。给两列同一 minsize（抬到内容自然宽之上）→ 列宽= minsize+均分余量，
+        # 与内容宽解耦，两列恒等（否则 ① 内容宽 > ②，grid 等权仍 ①宽②窄）。
+        f_img_top.columnconfigure(0, weight=1, minsize=400)
+        f_img_top.columnconfigure(1, weight=1, minsize=400)
+        f_img_top.rowconfigure(0, weight=1)
+        colA = ttk.LabelFrame(f_img_top, text=" ① 模型/编码器/VAE/LoRA 目录 ")
+        colA.grid(row=0, column=0, sticky="nsew", padx=(2, 1), pady=2)   # ① 占 grid 第 0 列（50%）
+        colA.grid_columnconfigure(1, weight=1)   # 下拉列撑满 → 尽量宽，路径/目录可辨认
+        _dir_items = [("model", "--diffusion-model"), ("encoder", "--llm"),
+                      ("vae", "--vae"), ("lora_dir", "--lora-model-dir"),
+                      ("ref", "--ref-image")]   # 参考图（图改图；仅 MiniMax edit_capable 生效，留空=纯文生图）
+        for i, (key, flag) in enumerate(_dir_items):
+            var = tk.StringVar(value="")
+            self.ipv[key] = var
+            var.trace_add("write", lambda *_: self._refresh_recommend())
+            ttk.Label(colA, text=flag).grid(row=i, column=0, sticky="w", padx=(4, 2), pady=1)   # flag 靠左
+            cb = ttk.Combobox(colA, textvariable=var, width=12)   # 自然宽小 → ①② grid 真等宽；sticky=we 撑满 50% 列
+            cb.grid(row=i, column=1, sticky="we", padx=2)          # 撑满中间列
+            self.iwidgets[key] = cb
+            ttk.Button(colA, text="…", width=3,                          # 只留 3 个点，无「浏览」
+                       command=lambda k=key: self._browse_img_param(k)).grid(row=i, column=2, sticky="e", padx=(2, 4))
+        colB = ttk.LabelFrame(f_img_top, text=" ② 生成参数 ")
+        colB.grid(row=0, column=1, sticky="nsew", padx=(1, 2), pady=2)   # ② 占 grid 第 1 列（50%）
+        colB.grid_columnconfigure(0, weight=1)                      # label 吃左 → OptionMenu 右对齐
+        _gen = [("aspect", "宽高比", IMAGE_ASPECTS, "16:9"), ("res", "分辨率", IMAGE_RES, "768"),
+                ("cfg", "Cfg", IMAGE_CFG, "1.1"), ("sampler", "采样器", IMAGE_SAMPLERS, "default"),
+                ("steps", "步数", IMAGE_STEPS, "16"), ("seed", "种子(-1随机)", IMAGE_SEEDS, "-1"),
+                ("format", "格式", IMAGE_FMTS, "png"),
+                ("strength", "改图强度", ["default", "0.3", "0.5", "0.7", "0.75", "0.9"], "default")]
+        for i, (key, label, choices, default) in enumerate(_gen):
+            var = tk.StringVar(value=default)
+            self.ipv[key] = var
+            var.trace_add("write", lambda *_: self._refresh_recommend())
+            ttk.Label(colB, text=label).grid(row=i, column=0, sticky="w", padx=(4, 2), pady=1)
+            om = ttk.OptionMenu(colB, var, choices[0], *choices)
+            om.grid(row=i, column=1, sticky="e", padx=2)   # 控件右对齐
+            self.iwidgets[key] = om
+        # LoRA 定制（下拉选择 → 已选列表：各自权重滑杆 + 移除；没选中的不出现）
+        _r = len(_gen)
+        ttk.Label(colB, text="LoRA（下拉选择，选中见下方）").grid(row=_r, column=0, columnspan=2,
+                                                                    sticky="w", padx=(4, 2), pady=(6, 0))
+        self.lora_pick_var = tk.StringVar(value="")
+        dd = ttk.Combobox(colB, textvariable=self.lora_pick_var, values=[], width=16, state="readonly")
+        dd.grid(row=_r + 1, column=0, columnspan=2, sticky="we", padx=2)
+        dd.bind("<<ComboboxSelected>>", lambda _e: self._add_lora())
+        self.lora_pick_dd = dd
+        self.lora_chosen = {}             # name -> DoubleVar(权重 0.0–2.0)，仅已选
+        self.lora_w_cache = {}           # 移除/换模型时缓存权重
+        self.lora_chosen_frame = ttk.Frame(colB)
+        self.lora_chosen_frame.grid(row=_r + 2, column=0, columnspan=2, sticky="we", padx=2)
+        self.lora_frame = self.lora_chosen_frame
+        colB.grid_rowconfigure(_r + 2, weight=1)
+        self._avail_loras = []
+        self.lora_dir_cur = ""
+        self._rebuild_lora_table(os.path.join(IMAGE_MODELS_DIR_DEFAULT, "loras"))
+
+        # ── 下块 f_img_bot：③ 提示词 + 负面提示词（并排 2 列；expand 撑开消除右列底部空白）
+        f_img_bot = ttk.LabelFrame(right, text=" ③ 提示词 / 负面提示词 ")
+        f_img_bot.pack(fill="both", expand=True, pady=2, before=self.f_ps)
+        self.f_img_bot = f_img_bot
+        self._track_row(f_img_bot, side="top", fill="both", expand=True, pady=2)
+
+        def mk_text(parent, key, label):
+            wc = ttk.Frame(parent)
+            wc.pack(side="left", fill="both", expand=True, padx=4, pady=4)
+            ttk.Label(wc, text=label).pack(anchor="w")
+            tx = tk.Text(wc, height=6, wrap="word", font=("Menlo", 11))
+            tx.pack(fill="both", expand=True)
+            tx.bind("<KeyRelease>", lambda *_: self._refresh_recommend())
+            self.itext[key] = tx
+        mk_text(f_img_bot, "prompt", "提示词")
+        mk_text(f_img_bot, "neg", "负面提示词")
+
+        # 图像预览区（替换文字页日志 frame，同槽；占模型库 5 行下方剩余空间）
+        img_previewf = ttk.LabelFrame(leftcol, text=" 图像预览 ")
+        img_previewf.pack(side="bottom", fill="both", pady=(4, 0))
+        self.img_previewf = img_previewf
+        self._track_row(img_previewf, side="bottom", fill="both", pady=(4, 0))
+        # 顶栏（预览窗口上方）：输出目录 + 浏览 + 最近输出 + 刷新 + 打开目录
+        ctr = ttk.Frame(img_previewf); ctr.pack(side="top", fill="x", padx=4, pady=(2, 2))
+        ttk.Label(ctr, text="输出目录").pack(side="left")
+        self.img_out_var = tk.StringVar(value=self.img_out_dir)
+        ttk.Entry(ctr, textvariable=self.img_out_var).pack(side="left", fill="x", expand=True, padx=4)
+        ttk.Button(ctr, text="浏览…", command=self._browse_img_out).pack(side="left")
+        self.img_last_lbl = ttk.Label(ctr, text="最近：（无）", anchor="w", foreground="#888")
+        self.img_last_lbl.pack(side="left", padx=(6, 2))
+        ttk.Button(ctr, text="刷新", command=self._refresh_img_preview).pack(side="left", padx=2)
+        ttk.Button(ctr, text="打开目录", command=self._open_img_out).pack(side="left", padx=2)
+        # 选中图操作行：点缩略图选中 → 删除 / 另存为 / 查看原图
+        selbar = ttk.Frame(img_previewf); selbar.pack(side="top", fill="x", padx=4, pady=(0, 2))
+        self.img_sel_lbl = ttk.Label(selbar, text="选中：（未选）", anchor="w", foreground="#888", width=14)
+        self.img_sel_lbl.pack(side="left")
+        ttk.Button(selbar, text="删除", command=self._img_delete_selected).pack(side="left", padx=(6, 2))
+        ttk.Button(selbar, text="另存", command=self._img_save_selected).pack(side="left", padx=2)
+        ttk.Button(selbar, text="查看", command=self._img_view_selected).pack(side="left", padx=2)
+        # 出图进度行：X/N 步 Progressbar（sd-cli 步数实时解析）
+        progbar = ttk.Frame(img_previewf); progbar.pack(side="top", fill="x", padx=4, pady=(0, 2))
+        self.img_prog_lbl = ttk.Label(progbar, text="出图：就绪", anchor="w", width=16)
+        self.img_prog_lbl.pack(side="left")
+        self.img_prog = ttk.Progressbar(progbar, orient="horizontal", mode="determinate")
+        self.img_prog.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        self._img_selected = None
+        # 2 列缩略图网格（最近 N 张，纵向可滚；点某张 → 原图大小查看）
+        gwrap = ttk.Frame(img_previewf); gwrap.pack(side="top", fill="both", expand=True, padx=4, pady=(0, 4))
+        self.img_grid = tk.Canvas(gwrap, bg="black", highlightthickness=0)   # 底色默认黑色
+        gs = ttk.Scrollbar(gwrap, orient="vertical", command=self.img_grid.yview)
+        self.img_grid.configure(yscrollcommand=gs.set)
+        gs.pack(side="right", fill="y")
+        self.img_grid.pack(side="left", fill="both", expand=True)
+        self.img_grid.bind("<Button-1>", self._on_thumb_click)          # 单击=选中（供 删除/另存/查看）
+        self.img_grid.bind("<Double-Button-1>", self._on_thumb_dclick)  # 双击=查看原图
+        self._thumb_items = []           # [(x, y, w, h, path), ...]
+        self._thumb_photos = []          # PIL/PhotoImage 引用防 GC
+        self._thumb_cols = 2            # 2 列
+        self._thumb_size = (150, 110)   # 单张缩略 宽×高
+        self._thumb_n = 8               # 最近 N 张
+
+    def _set_page_visible(self, page):
+        """仅切换可见性 + 导航按钮态；不重扫（重扫在 _switch_page）。
+        关键：page-frame 须用 before= 锚定回原槽位——pack_forget 后默认 pack 会落到
+        父容器末尾（root 顶层条/右列参数区被挤到底部，版面乱套、切页像失效）。"""
+        self.page = page
+        for fr in list(self._rowcfg):
+            fr.pack_forget()
+        # 左列模型库：图片页固定 5 行、不铺满（给预览区让位）；文字页 10 行铺满
+        self.left.pack_forget()
+        self.tree.configure(height=5 if page == "image" else 10)
+        if page == "image":
+            self.left.pack(side="top", fill="x")
+        else:
+            self.left.pack(side="top", fill="both", expand=True)
+        active = ([self.engbar, self.upgbar, self.f_eng, self.f_p, self.f_ovr, self.logf]
+                  if page == "text"
+                  else [self.img_engbar, self.f_eng_img, self.f_img_top, self.f_img_bot, self.img_previewf])
+        # 稳定锚点：每个 page-frame 归位到它 build 时的精确槽位（before= 其后驱共享帧）——
+        #   顶层条(engbar/upgbar/img_engbar) → dirbar 上
+        #   参数区(f_eng/f_p 文字 · f_eng_img/f_img_top/f_img_bot 图片) → 预设行 f_ps 上
+        #   自定义覆盖 f_ovr（文字专属） → 运行行 acts 上
+        #   side=bottom 的 logf/img_previewf 是左列唯一底栏，默认 pack 即可
+        anchor = {self.engbar: self.dirbar, self.upgbar: self.dirbar,
+                  self.img_engbar: self.dirbar,
+                  self.f_eng: self.f_ps, self.f_p: self.f_ps,
+                  self.f_eng_img: self.f_ps, self.f_img_top: self.f_ps, self.f_img_bot: self.f_ps,
+                  self.f_ovr: self.acts}
+        for fr in active:
+            cfg = dict(self._rowcfg[fr])
+            if fr in anchor:
+                cfg["before"] = anchor[fr]
+            if fr is self.img_previewf:
+                cfg["expand"] = True       # 预览区撑模型库 5 行下方剩余（可多图）
+            fr.pack(**cfg)
+        # 导航按钮：当前所在页 disable，另一页 enable（才能点过去切）
+        self._nav_text_btn.config(state=("disabled" if page == "text" else "normal"))
+        self._nav_img_btn.config(state=("normal" if page == "text" else "disabled"))
+        self._refresh_preset_names()       # 预设区按当前页重列（文字/图片预设分离）
+
+    def _switch_page(self, page):
+        if page == self.page:
+            return
+        self._set_page_visible(page)
+        self._log(f"切换到「{'图片' if page == 'image' else '文字'}」页")
+        # 切页先清空模型库列表（扫描是异步、NVMe 慢）——否则图片页会残留文字页 LLM 列表
+        self.tree.delete(*self.tree.get_children())
+        self.tree.insert("", "end", values=("（正在扫描模型库…）",))   # 占位提示，_fill_tree* 开头会清掉
+        if page == "image":
+            self.dir_var.set(self._image_models_dir)
+            self._img_model = None
+            self._scan_image()
+            # 图片页窗体宽度 = 初始页面（文字页）最右端（_text_win_w），非屏幕最右
+            self.root.update_idletasks()
+            self.root.geometry(f"{getattr(self, '_text_win_w', 1416)}x{getattr(self, '_text_win_h', 995)}")
+        else:
+            self.dir_var.set(self._text_models_dir)   # 复位到文字页目录（勿用被 image 页污染的 self.models_dir）
+            self._scan_text()
+            # 切回文字页：恢复原窗体尺寸
+            self.root.geometry(f"{getattr(self, '_text_win_w', 1416)}x{getattr(self, '_text_win_h', 995)}")
+        self._refresh_recommend()
+
+    def _scan_text(self):
+        self.models_dir = (self.dir_var.get().strip() or MODELS_DIR)
+        threading.Thread(target=self._scan_worker, daemon=True).start()
+
+    def _scan_image(self):
+        self.models_dir = (self.dir_var.get().strip() or IMAGE_MODELS_DIR_DEFAULT)
+        threading.Thread(target=self._scan_image_worker, daemon=True).start()
+
+    def _scan_image_worker(self):
+        try:
+            models = scan_image_models(self.models_dir)
+        except Exception as e:
+            self.q.put(f"[错误] 文生图模型扫描失败: {e}")
+            return
+        self.q.put("__IMG_SCAN_DONE__:" + json.dumps(models, ensure_ascii=False))
+
+    def _fill_tree_image(self, models):
+        if self.page != "image":
+            return                       # 跨页竞态：非图片页时丢弃 image 扫描回填（避免文字页被填成 image 模型）
+        self.tree.delete(*self.tree.get_children())
+        self.img_cache = {}
+        self._sort_vals = {}
+        for e in models:
+            try:
+                gb = os.path.getsize(e["model"]) / 1073741824 if os.path.isfile(e["model"]) else 0
+            except OSError:
+                gb = 0
+            iid = self.tree.insert("", "end", values=(e["name"], "-", "文生图", f"{gb:.1f}", "-", e["model"]))
+            self.img_cache[e["model"]] = e
+            self._sort_vals[iid] = {"name": e["name"], "b": 0.0, "kind": "文生图",
+                                     "gb": float(gb), "layer": 0}
+        if self._sort_col:
+            self._sort_tree()
+
+    def _rebuild_lora_table(self, loras_dir):
+        """按 loras 目录重建 ② 区 LoRA 定制：更新下拉可用 LoRA + 已选列表（各自权重滑杆 + 移除）。
+        已选里不在新目录的自动剔除（权重入 lora_w_cache 缓存，换回模型可恢复）。"""
+        self.lora_dir_cur = loras_dir or ""
+        self._avail_loras = sorted(list_loras(loras_dir))
+        for n in [n for n in self.lora_chosen if n not in self._avail_loras]:
+            self.lora_w_cache[n] = float(self.lora_chosen[n].get())
+            del self.lora_chosen[n]
+        self.lora_pick_dd["values"] = self._avail_loras
+        self.lora_pick_var.set("")
+        self._render_lora_chosen()
+
+    def _add_lora(self):
+        """下拉选中一个 LoRA → 加入已选列表（带权重滑杆）；重复选/空选忽略。"""
+        name = self.lora_pick_var.get().strip()
+        if not name or name not in self._avail_loras or name in self.lora_chosen:
+            self.lora_pick_var.set("")
+            return
+        self.lora_chosen[name] = tk.DoubleVar(value=float(self.lora_w_cache.get(name, 0.8)))
+        self.lora_pick_var.set("")
+        self._render_lora_chosen()
+        self._refresh_recommend()
+
+    def _remove_lora(self, name):
+        if name in self.lora_chosen:
+            self.lora_w_cache[name] = float(self.lora_chosen[name].get())
+            del self.lora_chosen[name]
+            self._render_lora_chosen()
+            self._refresh_recommend()
+
+    def _render_lora_chosen(self):
+        """把已选 LoRA 渲染成「名字 + 权重滑杆 + 数值 + 移除」列表（没选中的不出现）。"""
+        fr = self.lora_chosen_frame
+        for _c in fr.winfo_children():
+            _c.destroy()
+        for r, (name, wv) in enumerate(list(self.lora_chosen.items())):
+            row = ttk.Frame(fr)
+            row.grid(row=r, column=0, sticky="we", pady=1)
+            row.columnconfigure(1, weight=1)
+            ttk.Label(row, text=name, width=18, anchor="w").grid(column=0, row=0, sticky="w")
+            sl = ttk.Scale(row, from_=0.0, to=2.0, variable=wv, orient="horizontal", length=90)
+            sl.grid(column=1, row=0, sticky="we", padx=4)
+            lbl = ttk.Label(row, text=f"{wv.get():.2f}", width=4, foreground="#c77700")
+            lbl.grid(column=2, row=0, sticky="w")
+            def _u(*_, _l=lbl, _w=wv):
+                _l.config(text=f"{_w.get():.2f}")
+                self._refresh_recommend()
+            wv.trace_add("write", _u)
+            ttk.Button(row, text="✕", width=2,
+                       command=lambda n=name: self._remove_lora(n)).grid(column=3, row=0, sticky="w", padx=(4, 0))
+
+    def _browse_img_param(self, key):
+        """① 区浏览定制：model/encoder/vae → 选文件；lora_dir → 选目录（并刷新 LoRA 下拉）；ref → 选参考图。"""
+        if key == "lora_dir":
+            d = filedialog.askdirectory(parent=self.root, title="选择 LoRA 目录")
+            if d:
+                self.ipv["lora_dir"].set(d)
+                self._rebuild_lora_table(d)
+        elif key == "ref":
+            p = filedialog.askopenfilename(
+                parent=self.root, title="选择参考图（图改图，仅 MiniMax 生效）",
+                filetypes=(("图片", "*.png *.jpg *.jpeg *.webp *.bmp *.tiff"), ("所有文件", "*.*")))
+            if p:
+                self.ipv["ref"].set(p)
+        else:
+            p = filedialog.askopenfilename(
+                parent=self.root, title="选择文件",
+                filetypes=(("GGUF 模型/编码器", "*.gguf"), ("VAE", "*.safetensors"), ("所有文件", "*.*")))
+            if p:
+                self.ipv[key].set(p)
+
+    def _set_img_combo_values(self, key, values):
+        w = self.iwidgets.get(key)
+        if isinstance(w, ttk.Combobox):
+            uniq = [v for v in values if v]
+            w["values"] = uniq
+
+    def _img_prefill_from_model(self, m):
+        if not m:
+            return
+        pf = m.get("prefill") or {}
+        vals = {
+            "model": m.get("model", ""), "encoder": m.get("encoder", ""),
+            "vae": m.get("vae", ""), "lora_dir": m.get("loras", ""),
+            "cfg": str(pf.get("cfg") or "1.1") if pf else "1.1",
+            "aspect": str(pf.get("aspect") or "16:9") if pf else "16:9",
+            "res": str(pf.get("res") or "768") if pf else "768",
+            "sampler": "default",
+            "steps": str(pf.get("steps") or "16") if pf else "16",
+            "seed": str(pf.get("seed")) if (pf and pf.get("seed") is not None) else "-1",
+            "format": str(pf.get("format") or "png") if pf else "png",
+        }
+        # ① 区下拉变体（模型量化 / 编码器 / VAE 候选）→ B 配方各元素可切换
+        self._set_img_combo_values("model", m.get("model_variants") or [m.get("model", "")])
+        self._set_img_combo_values("encoder", m.get("encoders") or [m.get("encoder", "")])
+        self._set_img_combo_values("vae", m.get("vae_cands") or [m.get("vae", "")])
+        for k, v in vals.items():
+            if k in self.ipv:
+                try:
+                    self.ipv[k].set(v)
+                except tk.TclError:
+                    pass
+        self._set_img_text("prompt", (pf or {}).get("prompt") or "")
+        self._set_img_text("neg", (pf or {}).get("neg") or "")
+        self._rebuild_lora_table(m.get("loras", ""))
+
+    def _set_img_text(self, key, val):
+        tx = self.itext.get(key)
+        if not tx:
+            return
+        tx.config(state="normal")
+        tx.delete("1.0", "end")
+        tx.insert("1.0", val or "")
+        tx.config(state="normal")
+
+    def _refresh_recommend_image(self):
+        m = self._img_model
+        p = {k: self.ipv[k].get() for k in self.ipv if k in ("model", "encoder", "vae", "lora_dir",
+                                                              "aspect", "res", "cfg", "sampler",
+                                                              "steps", "seed", "format",
+                                                              "ref", "strength")}
+        p["edit_capable"] = bool((m or {}).get("edit_capable"))   # MiniMax 才走图改图（-r）；m 可能为 None
+        user_prompt = self.itext["prompt"].get("1.0", "end").strip()
+        p["neg"] = self.itext["neg"].get("1.0", "end").strip()
+        # LoRA：②区下拉选择的已选 LoRA（各自权重）→ 提示词 <lora:名:权重> 标签 + --lora-model-dir
+        sel = list(self.lora_chosen.keys())
+        wt = {n: float(self.lora_chosen[n].get()) for n in sel}
+        if sel:
+            tags = " ".join(f"<lora:{n}:{wt[n]:.2f}>" for n in sel)
+            p["prompt"] = (tags + " " + user_prompt).strip()
+            p["lora_dir"] = (p.get("lora_dir") or getattr(self, "lora_dir_cur", "")
+                             or (self._img_model or {}).get("loras", "")).strip()
+        else:
+            p["prompt"] = user_prompt
+            p["lora_dir"] = ""          # 无 LoRA → 不传 --lora-model-dir（防空目录/静默无效）
+        if not m:
+            self.info.config(text="（选择左侧文生图模型以生成命令）", fg="#888")
+            self._cmd_available = False
+            self._refresh_btns()
+            return
+        if not p.get("model") or not p.get("encoder"):
+            self.info.config(text=f"模型或文本编码器路径缺失（{m['name']}）", fg="#c0392b")
+            self._cmd_available = False
+            self._refresh_btns()
+            return
+        img_engine = (self.img_engine_var.get().split("（自动）")[0].split("(自动)")[0].strip()
+                     or IMG_ENGINE_DEFAULT)
+        outdir = (self.img_out_var.get().strip() if hasattr(self, "img_out_var") else self.img_out_dir) or self.img_out_dir
+        try:
+            offload = os.path.getsize(p["model"]) > 5 * 1073741824
+        except OSError:
+            offload = False
+        cmd, out = build_image_command(m, p, outdir, img_engine, offload=offload)
+        import shlex
+        # shlex.join：含空格的 -p/-n 提示词自动加引号 → _run_image 的 shlex.split 才能还原为单 token
+        # （旧 " ".join 不加引号，提示词被按空格拆碎 → sd-cli 只吃到第一个词 = 不理提示词/无法生成）
+        cmd_str = shlex.join(cmd)
+        self._last_cmd = cmd_str
+        self.cmd.config(state="normal")
+        self.cmd.delete("1.0", "end")
+        self.cmd.insert("1.0", cmd_str)
+        self.cmd.config(state="disabled")
+        w, h = _aspect_wh(p.get("aspect", "16:9"), p.get("res", "768"))
+        sam = p.get("sampler") or "default"
+        note = (f"{m['name']} · {w}×{h} · 步数 {p.get('steps')} · cfg {p.get('cfg')} · 采样器 {sam}"
+                f"\n编码器 {os.path.basename(p.get('encoder') or '')} · VAE {os.path.basename(p.get('vae') or '')}"
+                f"\n输出 → {outdir}")
+        if offload:
+            note += "\n（权重 >5GB 已自动加 --offload-to-cpu）"
+        if sel:
+            note += ("\n已挂 LoRA：" + "，".join(f"{n} {wt[n]:.2f}" for n in sel)
+                     + "；Turbo/低步数建议 cfg≤1.5 防烧色")
+        self.info.config(text=note, fg="#c77700")
+        self._cmd_available = True
+        self._refresh_btns()
+
+    def _run_image(self):
+        if self.proc and self.proc.poll() is None:
+            messagebox.showinfo("生成中", "已有生成任务在运行，请先停止。")
+            return
+        cmd_str = self.cmd.get("1.0", "end").strip()
+        if not cmd_str:
+            messagebox.showwarning("无命令", "请先选择文生图模型并填写提示词。")
+            return
+        import shlex
+        cmd_list = shlex.split(cmd_str)
+        outdir = (self.img_out_var.get().strip() if hasattr(self, "img_out_var") else self.img_out_dir) or self.img_out_dir
+        self._out_dir = outdir
+        self._running_bin = cmd_list[0]
+        self._log(f"[图片] 启动生成: {cmd_str}")
+        try:
+            self.proc = subprocess.Popen(cmd_list, shell=False, cwd=BASE,
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         stdin=subprocess.DEVNULL, start_new_session=True,
+                                         text=True, bufsize=1)
+        except Exception as e:
+            self._log(f"[图片] 启动失败: {e}")
+            self.status.config(text="就绪", foreground="#16202e")
+            return
+        self._reader_stop = False
+        self._health_stop = True          # 文生图一次性生成，无 /health 轮询
+        threading.Thread(target=self._img_reader, daemon=True).start()
+        self._set_run_ui(True)
+        self.status.config(text="生成中…", foreground="#c77700")
+        self._update_img_progress(0, 0, "加载模型…")
+
+    def _img_reader(self):
+        import re as _re
+        p = self.proc
+        step_re = re.compile(r'(\d+)\s*/\s*(\d+)\s*-\s*[\d.]+\s*it/s')
+        for line in iter(p.stdout.readline, ""):
+            self.q.put("OUT:" + line)
+            ms = step_re.search(line)          # 出图步数 → 专用进度事件（不依赖共用日志分支）
+            if ms:
+                self.q.put(f"__IMG_PROGRESS__:{ms.group(1)}:{ms.group(2)}")
+        rc = p.wait()
+        newest = self._find_newest(getattr(self, "_out_dir", self.img_out_dir))
+        self.q.put(f"__IMG_DONE__:{rc}:{newest or ''}")
+
+    def _find_newest(self, outdir):
+        import glob
+        best, bt = None, 0.0
+        for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
+            for f in glob.glob(os.path.join(outdir, ext)):
+                try:
+                    m = os.path.getmtime(f)
+                except OSError:
+                    continue
+                if m > bt:
+                    bt, best = m, f
+        return best
+
+    def _list_recent_imgs(self, outdir, n=None):
+        import glob
+        n = n or getattr(self, "_thumb_n", 8)
+        files = []
+        for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
+            files += glob.glob(os.path.join(outdir, ext))
+        files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        return files[:n]
+
+    def _load_preview(self, path):
+        # 兼容旧调用（__IMG_DONE__ 泵事件）：直接刷新整个 2 列缩略图网格
+        self._refresh_img_preview()
+
+    def _refresh_img_preview(self):
+        outdir = (self.img_out_var.get().strip() if hasattr(self, "img_out_var") else self.img_out_dir)
+        recent = self._list_recent_imgs(outdir)
+        newest = recent[0] if recent else None
+        self.img_last_lbl.config(text=("最近：" + os.path.basename(newest)) if newest else "最近：（无）")
+        tw, th = self._thumb_size
+        self._thumb_photos = []
+        self.img_grid.delete("all")
+        self._thumb_items = []
+        for i, p in enumerate(recent):
+            ph = self._make_thumb(p, tw, th)
+            if ph is None:
+                continue
+            x = 6 + (i % self._thumb_cols) * (tw + 8)
+            y = 6 + (i // self._thumb_cols) * (th + 8)
+            self.img_grid.create_rectangle(x, y, x + tw, y + th, outline="#c3cbd8", width=1)
+            self.img_grid.create_image(x + 2, y + 2, anchor="nw", image=ph)
+            self._thumb_items.append((x, y, tw, th, p))
+        bbox = self.img_grid.bbox("all")
+        if bbox:
+            self.img_grid.configure(scrollregion=(0, 0, max(bbox[2] + 20, 260), bbox[3] + 12))
+        else:
+            self.img_grid.create_text(10, 20, anchor="nw", text="（输出目录暂无图片）", fill="#999")
+        self._redraw_thumb_highlight()   # 刷新后保留选中高亮
+        self._log(f"[图片] 预览刷新: {len(recent)} 张（最近 {os.path.basename(newest) if newest else '空'}）")
+
+    def _make_thumb(self, path, w, h):
+        try:
+            from PIL import Image, ImageTk
+            im = Image.open(path).convert("RGB")
+            im.thumbnail((w, h))
+            ph = ImageTk.PhotoImage(im)
+            self._thumb_photos.append(ph)
+            return ph
+        except Exception:
+            return None
+
+    def _on_thumb_click(self, ev):
+        """单击缩略图 → 选中（供 删除/另存/查看原图）。"""
+        for (x, y, w, h, p) in self._thumb_items:
+            if x <= ev.x < x + w and y <= ev.y < y + h:
+                self._select_thumb(p)
+                break
+
+    def _on_thumb_dclick(self, ev):
+        """双击缩略图 → 查看原图。"""
+        for (x, y, w, h, p) in self._thumb_items:
+            if x <= ev.x < x + w and y <= ev.y < y + h:
+                self._open_full(p)
+                break
+
+    def _select_thumb(self, path):
+        self._img_selected = path
+        self.img_sel_lbl.config(text="选中：" + os.path.basename(path), foreground="#1a7f37")
+        self._redraw_thumb_highlight()
+
+    def _redraw_thumb_highlight(self):
+        self.img_grid.delete("sel")
+        for (x, y, w, h, p) in self._thumb_items:
+            if p == getattr(self, "_img_selected", None):
+                self.img_grid.create_rectangle(x, y, x + w, y + h, outline="#ff5252",
+                                               width=3, tags="sel")
+
+    def _img_view_selected(self):
+        if self._img_selected:
+            self._open_full(self._img_selected)
+
+    def _img_delete_selected(self):
+        p = self._img_selected
+        if not p or not os.path.isfile(p):
+            messagebox.showinfo("删除", "未选中图片（先点一张缩略图）。")
+            return
+        if messagebox.askyesno("删除", f"删除 {os.path.basename(p)}？（不可恢复）"):
+            try:
+                os.remove(p)
+                self._img_selected = None
+                self.img_sel_lbl.config(text="选中：（未选）", foreground="#888")
+                self._refresh_img_preview()
+                self._log(f"[图片] 已删除 {os.path.basename(p)}")
+            except OSError as e:
+                messagebox.showerror("删除失败", str(e))
+
+    def _img_save_selected(self):
+        p = self._img_selected
+        if not p or not os.path.isfile(p):
+            messagebox.showinfo("另存", "未选中图片（先点一张缩略图）。")
+            return
+        dest = filedialog.asksaveasfilename(
+            parent=self.root, title="另存为",
+            initialfile=os.path.basename(p),
+            filetypes=(("PNG", "*.png"), ("JPEG", "*.jpg"), ("WebP", "*.webp"), ("所有文件", "*.*")))
+        if dest:
+            try:
+                import shutil
+                shutil.copyfile(p, dest)
+                self._log(f"[图片] 已另存 → {dest}")
+            except OSError as e:
+                messagebox.showerror("另存失败", str(e))
+
+    def _update_img_progress(self, cur, tot, note=None):
+        """出图进度：Progressbar(cur/tot) + “出图：X/N 步”标签。"""
+        try:
+            self.img_prog.configure(maximum=max(1, tot or 1), value=(cur or 0))
+        except tk.TclError:
+            pass
+        if note:
+            self.img_prog_lbl.config(text=f"出图：{note}")
+        elif tot:
+            self.img_prog_lbl.config(text=f"出图：{cur}/{tot} 步")
+        else:
+            self.img_prog_lbl.config(text="出图：就绪")
+
+    def _open_full(self, path):
+        win = tk.Toplevel(self.root)
+        win.title(os.path.basename(path))
+        try:
+            from PIL import Image, ImageTk
+            im = Image.open(path).convert("RGB")
+            ow, oh = im.width, im.height
+            # 按比例缩进 1100×760 框内（不放大、不裁切）——修 1:1 图被“独立 cap 宽/高”只显上半截
+            scale = min(1100 / ow, 760 / oh, 1.0)
+            cw, ch = max(1, int(ow * scale)), max(1, int(oh * scale))
+            if (cw, ch) != (ow, oh):
+                im = im.resize((cw, ch), Image.LANCZOS)
+            ph = ImageTk.PhotoImage(im)
+            self._full_photo = ph          # 防 GC
+            c = tk.Canvas(win, width=cw, height=ch, highlightthickness=0, bg="#222")
+            c.create_image(0, 0, anchor="nw", image=ph)
+            c.pack()
+            win.geometry(f"{cw}x{ch + 24}")
+            self._log(f"[图片] 原图查看: {os.path.basename(path)}（显示 {cw}×{ch} / 原 {ow}×{oh}）")
+        except Exception as e:
+            ttk.Label(win, text=f"打开原图失败: {e}").pack(padx=10, pady=10)
+
+    def _browse_img_engine(self):
+        p = filedialog.askopenfilename(parent=self.root, title="选择文生图引擎 (sd-cli)")
+        if p:
+            self.img_engine_var.set(p)
+
+    def _apply_img_engbar(self):
+        cfg = _load_config()
+        cfg["image_bin"] = self.img_engine_var.get().strip()
+        cfg["reserve_bin"] = self.img_reserve_var.get().strip()
+        _save_config(cfg)
+        self._log(f"[图片] 引擎路径已应用: 图引擎={self.img_engine_var.get() or '(默认 sd-cli)'}")
+
+    def _browse_img_out(self):
+        d = filedialog.askdirectory(parent=self.root, title="选择图片输出目录",
+                                    initialdir=(self.img_out_var.get() or self.img_out_dir))
+        if d:
+            self.img_out_var.set(d)
+            self._refresh_recommend()
+
+    def _open_img_out(self):
+        d = (self.img_out_var.get().strip() if hasattr(self, "img_out_var") else self.img_out_dir)
+        try:
+            subprocess.Popen(["open", d])
+        except Exception as e:
+            self._log(f"[图片] 打开目录失败: {e}")
 
     def _refresh_hw_bar(self):
         hw = self.hw
         v_ok = os.path.exists(VANILLA_ABS)
         t_ok = os.path.exists(TOSH_ABS)
+        ik_ok = os.path.exists(IK_ABS)
         self.hw_lbl.config(
             text=f"{hw.cpu_brand} · {hw.ram_gb:.0f} GiB · "
                  f"{hw.physical_cores}C/{hw.logical_cores}T · "
                  f"Metal 计算={'是' if hw.metal_compute else '否（显存仅显示）'}   |   "
-                 f"引擎 vanilla={'✓' if v_ok else '✗缺失'}  tosh={'✓' if t_ok else '✗缺失'}")
+                 f"引擎 vanilla={'✓' if v_ok else '✗缺失'}  tosh={'✓' if t_ok else '✗缺失'}  ik={'✓' if ik_ok else '✗缺失'}")
 
     def _set_run_ui(self, running: bool):
         """统一重绘四个按钮：运行中→运行钮绿底“● 正在运行”、停止钮红底；
@@ -693,25 +1803,38 @@ class App:
             out = subprocess.run(["ioreg", "-r", "-k", "PerformanceStatistics"],
                                  capture_output=True, text=True, timeout=3).stdout
             import re
-            vram_used = vram_free = gpu_util = None
+            dev_util = gpu_act = vram_used = vram_free = temp = power = None
             for ln in out.splitlines():
+                m = re.search(r'"Device Utilization %"\s*=\s*(\d+)', ln)      # AMD 真实计算利用率
+                if m:
+                    dev_util = int(m.group(1))
+                m = re.search(r'"GPU Activity\(%)"\s*=\s*(\d+)', ln)        # 旧 iGPU key（AMD 上恒 0，仅兜底）
+                if m:
+                    gpu_act = int(m.group(1))
                 m = re.search(r'"inUseVidMemoryBytes"\s*=\s*(\d+)', ln)
                 if m:
                     vram_used = int(m.group(1))
                 m = re.search(r'"vramFreeBytes"\s*=\s*(\d+)', ln)
                 if m:
                     vram_free = int(m.group(1))
-                m = re.search(r'"GPU Activity\(%\)"\s*=\s*(\d+)', ln)
+                m = re.search(r'"Temperature\(C\)"\s*=\s*(\d+)', ln)
                 if m:
-                    gpu_util = int(m.group(1))
+                    temp = int(m.group(1))
+                m = re.search(r'"Total Power\(W\)"\s*=\s*(\d+)', ln)
+                if m:
+                    power = int(m.group(1))
+            # GPU 计算负载条 = 真实利用率（Device Utilization % 优先，GPU Activity 兜底）；
+            # 显存/温度/功率 只进注释。旧 bug：AMD 上 "GPU Activity(%)" 恒 0 → 条恒 0，或误用 VRAM 占比冒充。
+            gpu_pct = dev_util if dev_util is not None else gpu_act
+            parts = []
             if vram_used is not None and vram_free is not None:
-                vram_total = vram_used + vram_free
-                gpu_pct = gpu_util if gpu_util is not None else min(100.0, 100.0 * vram_used / vram_total)
-                used_gb = vram_used / 1024 / 1024 / 1024
-                total_gb = vram_total / 1024 / 1024 / 1024
-                gpu_note = f"VRAM {used_gb:.1f}/{total_gb:.1f} GiB"
-                if gpu_util is not None:
-                    gpu_note += f" | GPU {gpu_util}%"
+                parts.append("VRAM %.1f/%.1f GiB" % (vram_used / 1073741824,
+                                                     (vram_used + vram_free) / 1073741824))
+            if temp is not None:
+                parts.append("%d°C" % temp)
+            if power is not None:
+                parts.append("%dW" % power)
+            gpu_note = (" | ".join(parts)) if parts else "powermetrics 需 sudo（利用率未取）"
         except Exception:
             pass
         if gpu_pct is None and not self.hw.metal_compute:
@@ -744,18 +1867,27 @@ class App:
         if d:
             self.models_dir = d
             self.dir_var.set(d)
+            if self.page == "image":
+                self._image_models_dir = d
+                self._log(f"文生图模型库已切换 → {d}")
+                self._scan_image()
+                return
+            self._text_models_dir = d
             _save_config(_load_config() | {"models_dir": d})
             self._log(f"模型库已切换 → {d}")
             # 刷新 MTP / mmproj 候选
-            global MTP_CANDS, MTP_DISPLAY, MTP_MAP, MMPROJ_CANDS, MMPROJ_DISPLAY, MMPROJ_MAP
+            global MTP_CANDS, MTP_DISPLAY, MTP_MAP, MMPROJ_CANDS, MMPROJ_DISPLAY, MMPROJ_MAP, LORA_CANDS, LORA_DISPLAY, LORA_MAP
             MTP_CANDS, MTP_DISPLAY, MTP_MAP = _build_mtp_cands(d)
             MMPROJ_CANDS, MMPROJ_DISPLAY, MMPROJ_MAP = _build_mmproj_cands(d)
+            LORA_CANDS, LORA_DISPLAY, LORA_MAP = _build_lora_cands(d)
             # 更新 Combobox 候选值
             for key, widget in self.widgets.items():
                 if key == "spec_draft_model":
                     widget["values"] = ["default", "off"] + MTP_DISPLAY[1:]
                 elif key == "mmproj":
                     widget["values"] = ["default"] + MMPROJ_DISPLAY[1:]
+                elif key == "lora":
+                    widget["values"] = ["default", "off"] + LORA_DISPLAY[1:]
             self._scan_async()
 
     def _refresh_engbar(self):
@@ -776,64 +1908,227 @@ class App:
             self.tosh_var.set(t_cfg)
         else:
             self.tosh_var.set(TOSH_BIN_DEFAULT + "  (默认路径: 配置为空)")
-        global VANILLA_ABS, TOSH_ABS
+        i_cfg = cfg.get("ik_bin", "").strip()
+        if i_cfg:
+            self.ik_var.set(i_cfg)
+        else:
+            self.ik_var.set(IK_BIN_DEFAULT + "  (默认路径: 配置为空)")
+        global VANILLA_ABS, TOSH_ABS, IK_ABS
         VANILLA_ABS = v_cfg or os.path.abspath(shutil.which("llama-server") or VANILLA_BIN_FALLBACK)
         TOSH_ABS = t_cfg or TOSH_BIN_DEFAULT
+        IK_ABS = i_cfg or IK_BIN_DEFAULT
+        # 同步 recommend 模块里 import 时冻结的 VANILLA_BIN/TOSH_BIN/IK_BIN（binary_for 读模块全局）
+        # → App 内升级/改引擎路径后，不必重启 app，pick_engine 即用新路径
+        import recommend as _rec
+        _rec.VANILLA_BIN = VANILLA_ABS
+        _rec.TOSH_BIN = TOSH_ABS
+        _rec.IK_BIN = IK_ABS
 
     def _browse_engine(self, which: str):
         import tkinter.filedialog as fd
-        cur = self.vanilla_var.get() if which == "vanilla" else self.tosh_var.get()
-        p = fd.askopenfilename(initialfile=cur, title=f"选择 {which} 引擎可执行文件")
-        if p:
-            if which == "vanilla":
-                self.vanilla_var.set(p)
-            else:
-                self.tosh_var.set(p)
-            cfg = _load_config()
-            cfg[which + "_bin"] = p
-            _save_config(cfg)
-            global VANILLA_ABS, TOSH_ABS
-            if which == "vanilla":
-                VANILLA_ABS = p
-            else:
-                TOSH_ABS = p
-            self._refresh_hw_bar()
-            self._refresh_engbar()
-            self._log(f"引擎路径已更新: {which} → {p}")
+        global VANILLA_ABS, TOSH_ABS, IK_ABS
+        _v = {"vanilla": self.vanilla_var, "tosh": self.tosh_var, "ik": self.ik_var}.get(which)
+        if _v is None:
+            return
+        p = fd.askopenfilename(initialfile=_v.get(), title=f"选择 {which} 引擎可执行文件")
+        if not p:
+            return
+        _v.set(p)
+        cfg = _load_config()
+        cfg[which + "_bin"] = p
+        _save_config(cfg)
+        if which == "vanilla":
+            VANILLA_ABS = p
+        elif which == "tosh":
+            TOSH_ABS = p
+        else:
+            IK_ABS = p
+        self._refresh_hw_bar()
+        self._refresh_engbar()
+        self._log(f"引擎路径已更新: {which} → {p}")
 
     def _apply_engbar(self):
-        """engbar「应用」按钮：把两个输入框的文本写进配置并立即生效。
-        支持粘贴新路径 / 留空（留空 = 恢复自动探测，升级 llama.cpp 后装进 PATH 即可）。
-        输入带「(自动探测)」后缀的自动回显文本时，自动剥离后缀存为配置。"""
-        global VANILLA_ABS, TOSH_ABS
+        """engbar「应用」按钮：把三个输入框（vanilla/tosh/ik）的文本写进配置并立即生效。
+        留空 = 恢复自动探测/默认。输入带「(自动探测)」后缀的自动回显文本时自动剥离。"""
+        global VANILLA_ABS, TOSH_ABS, IK_ABS
         import shutil
         cfg = _load_config()
-        v_raw = self.vanilla_var.get().strip()
-        t_raw = self.tosh_var.get().strip()
-        # 剥离「(自动探测: 配置为空)」后缀（那是 _refresh_engbar 回显的，不是用户输入的）
-        v_in = re.sub(r"\s*\(自动探测: 配置为空\)$", "", v_raw).strip()
-        t_in = re.sub(r"\s*\(默认路径: 配置为空\)$", "", t_raw).strip()
+        # vanilla：留空 = 自动探测（which llama-server → 本地 bin 兜底）
+        v_in = re.sub(r"\s*\(自动探测: 配置为空\)$", "", self.vanilla_var.get().strip()).strip()
         if v_in:
             v_in = os.path.abspath(v_in)
             if not os.path.exists(v_in):
                 self._log(f"[警告] vanilla 引擎路径不存在: {v_in}")
-            cfg["vanilla_bin"] = v_in
-            VANILLA_ABS = v_in
+            cfg["vanilla_bin"] = v_in; VANILLA_ABS = v_in
         else:
             cfg.pop("vanilla_bin", None)
             VANILLA_ABS = os.path.abspath(shutil.which("llama-server") or VANILLA_BIN_FALLBACK)
+        # tosh：留空 = 默认 ToshLLM 路径
+        t_in = re.sub(r"\s*\(默认路径: 配置为空\)$", "", self.tosh_var.get().strip()).strip()
         if t_in:
             t_in = os.path.abspath(t_in)
             if not os.path.exists(t_in):
                 self._log(f"[警告] tosh 引擎路径不存在: {t_in}")
-            cfg["tosh_bin"] = t_in
-            TOSH_ABS = t_in
+            cfg["tosh_bin"] = t_in; TOSH_ABS = t_in
         else:
-            cfg.pop("tosh_bin", None)
-            TOSH_ABS = TOSH_BIN_DEFAULT
+            cfg.pop("tosh_bin", None); TOSH_ABS = TOSH_BIN_DEFAULT
+        # ik：留空 = 默认 ik 路径
+        i_in = re.sub(r"\s*\(默认路径: 配置为空\)$", "", self.ik_var.get().strip()).strip()
+        if i_in:
+            i_in = os.path.abspath(i_in)
+            if not os.path.exists(i_in):
+                self._log(f"[警告] ik 引擎路径不存在: {i_in}")
+            cfg["ik_bin"] = i_in; IK_ABS = i_in
+        else:
+            cfg.pop("ik_bin", None); IK_ABS = IK_BIN_DEFAULT
         _save_config(cfg)
         self._refresh_hw_bar()
-        self._log("引擎路径已应用" + ("（空 = 自动探测）" if not (v_in or t_in) else ""))
+        self._log("引擎路径已应用" + ("（空 = 自动探测/默认）" if not (v_in or t_in or i_in) else ""))
+
+    # ---------------- llama.cpp 联网升级（11-19） ----------------
+    def _on_upgrade_click(self):
+        """「检查并升级」按钮：后台查 GitHub（不卡 UI），有新版本再弹选择框。"""
+        if self._upgrading:
+            self._log("[升级] 升级进行中，请稍候")
+            return
+        self._upgrading = True
+        self.upg_btn.config(state="disabled")
+        threading.Thread(target=self._upgrade_check_worker, daemon=True).start()
+
+    def _upgrade_check_worker(self):
+        """线程：查最新/稳定/本地 → 已最新则收尾，否则入队 __UPG_ASK__ 让主线程弹选择框。
+        本线程不碰任何 widget，只经 self.q（pump 处理）。"""
+        try:
+            self.q.put("[升级] 正在查询 GitHub llama.cpp 最新版本…")
+            info = upgrade_check()
+        except Exception as e:
+            self.q.put("__UPG_FAIL__:" + str(e))
+            return
+        cur, lat, st = info["cur_num"], info["latest_num"], info["stable_num"]
+        seg = [f"本地 b{cur}" if cur else "本地未知"]
+        seg.append(f"稳定 b{st}") if st else None
+        seg.append(f"最新 b{lat}")
+        note = f"（{info['cur_src']}）" if (cur and info["cur_src"] and "bin/llama-b" not in info["cur_src"]) else ""
+        self.q.put("[升级] " + " | ".join(seg) + note)
+        if cur is not None and cur >= lat:
+            self.q.put("__UPG_INFO__:" + json.dumps(info, ensure_ascii=False))
+            self.q.put("[升级] 本地已是最新版本，无需下载")
+            return
+        self.q.put("__UPG_ASK__:" + json.dumps(info, ensure_ascii=False))
+
+    def _upg_label(self, info: dict):
+        """升级行版本标签：本地 bX · 稳定 bY · 最新 bZ（缺项省略）。"""
+        seg = []
+        seg.append(f"本地 b{info['cur_num']}" if info.get("cur_num") else "本地未知")
+        if info.get("stable_num"):
+            seg.append(f"稳定 b{info['stable_num']}")
+        seg.append(f"最新 b{info['latest_num']}")
+        self.up_ver_lbl.config(text=" · ".join(seg))
+
+    def _ask_upgrade(self, info: dict):
+        """主线程：选版本安装（最新；稳定高于本地时才给）。取消 = __UPG_FAIL__ 收尾。"""
+        lat, st, cur = info["latest_num"], info.get("stable_num"), info.get("cur_num")
+        win = tk.Toplevel(self.root)
+        win.title("llama.cpp 联网升级")
+        win.transient(self.root)
+        try:
+            win.geometry(f"+{self.root.winfo_x() + 320}+{self.root.winfo_y() + 160}")
+        except Exception:
+            pass
+        ttk.Label(win, text=f"本地当前: b{cur}" + (f"（{info['cur_src']}）" if info.get("cur_src") else "")
+                  + "\n选择要下载安装的版本:",
+                  font=("Menlo", 11), anchor="w", justify="left").pack(fill="x", padx=12, pady=(10, 4))
+        def pick(num, url):
+            win.destroy()
+            self._start_download(num, url)
+        if info.get("latest_url"):
+            ttk.Button(win, text=f"下载并安装 最新 b{lat}（推荐）",
+                       command=lambda: pick(lat, info["latest_url"])).pack(fill="x", padx=12, pady=2)
+        if st and st != lat and st > (cur or 0) and info.get("stable_url"):
+            ttk.Button(win, text=f"安装 稳定 b{st}",
+                       command=lambda: pick(st, info["stable_url"])).pack(fill="x", padx=12, pady=2)
+        def cancel():
+            win.destroy()
+            self.q.put("__UPG_FAIL__:用户取消升级")
+        ttk.Button(win, text="取消", command=cancel).pack(fill="x", padx=12, pady=(6, 10))
+        try:
+            win.grab_set()          # 窗口不可见/无头场景 grab 可能 TclError，不可连累 pump
+        except Exception:
+            pass
+        win.focus_force()
+
+    def _start_download(self, num: int, url: str):
+        threading.Thread(target=self._upgrade_download_worker, args=(num, url), daemon=True).start()
+
+    def _upgrade_download_worker(self, num: int, url: str):
+        """线程：下载 → 解包 bin/llama-bNNNN/ → 校验 --version → 轮次删旧版 → __UPG_DONE__。
+        全程不碰 widget；配置写回/engbar 刷新留给主线程 __UPG_DONE__ 处理。"""
+        import tarfile, zipfile, shutil as _sh
+        os_name, _arch = _plat_arch()
+        fpath = url.rsplit("/", 1)[-1]
+        tmpdir = os.path.join(BASE, "bin", ".dl")
+        os.makedirs(tmpdir, exist_ok=True)
+        fpath = os.path.join(tmpdir, fpath)
+        self.q.put(f"[升级] 下载 {fpath} …")
+        try:
+            def prog(pct, got, total):
+                self.q.put(f"[升级] 下载 {pct}%（{got / 1048576:.1f}/{total / 1048576:.1f} MB）")
+            _http_download(url, fpath, prog)
+        except Exception as e:
+            try:
+                os.remove(fpath)
+            except OSError:
+                pass
+            self.q.put(f"__UPG_FAIL__:下载失败: {e}")
+            return
+        # 解包到 bin/：filter="data" 阻断路径穿越且保留 dylib 相对 symlink（16 个，11-19 实测）；
+        # py<3.12 无 filter 参数 → TypeError 回退裸解包
+        dest = os.path.join(BASE, "bin")
+        try:
+            if fpath.endswith(".zip"):
+                with zipfile.ZipFile(fpath) as z:
+                    z.extractall(dest)
+            else:
+                with tarfile.open(fpath, "r:gz") as t:
+                    try:
+                        t.extractall(dest, filter="data")
+                    except TypeError:
+                        t.extractall(dest)
+        except Exception as e:
+            self.q.put(f"__UPG_FAIL__:解包失败: {e}")
+            return
+        srv = os.path.join(dest, f"llama-b{num}", "llama-server")
+        if not os.path.isfile(srv):
+            self.q.put(f"__UPG_FAIL__:解包结果缺 {srv}（旧版未动，可重试）")
+            return
+        for fn in os.listdir(os.path.dirname(srv)):
+            p2 = os.path.join(os.path.dirname(srv), fn)
+            if os.path.isfile(p2) and not os.path.islink(p2) and fn.startswith("llama-"):
+                os.chmod(p2, 0o755)
+        if os_name == "darwin":
+            # 剥离隔离属性（urllib 下载本不带 quarantine，浏览器代下的文件才带；失败无害）
+            subprocess.run(["xattr", "-dr", "com.apple.quarantine", os.path.dirname(srv)],
+                           capture_output=True)
+        # 校验新版可运行
+        try:
+            vout = subprocess.run([srv, "--version"], capture_output=True, text=True, timeout=15)
+            vline = (vout.stdout or "").strip().splitlines()
+            self.q.put(f"[升级] 新版校验: {vline[0] if vline else 'ok'}")
+        except Exception as e:
+            self.q.put(f"__UPG_FAIL__:新版运行校验失败: {e}（旧版未动）")
+            return
+        # 轮次删除旧版：保留 新 + 最近 1 旧；正在运行的引擎所在目录不删
+        running_bin = self._running_bin if (self.proc is not None and self.proc.poll() is None) else None
+        dropped = rotate_old_builds(num, running_bin=running_bin)
+        for p in dropped:
+            self.q.put(f"[升级] 轮次删除旧版: {p}")
+        try:
+            os.remove(fpath)
+            _sh.rmtree(tmpdir, ignore_errors=True)
+        except OSError:
+            pass
+        self.q.put("__UPG_DONE__:" + json.dumps({"num": num, "path": srv, "dropped": dropped},
+                                                ensure_ascii=False))
 
     def _scan_worker(self):
         try:
@@ -851,6 +2146,12 @@ class App:
         if not sel:
             return
         pid = self.tree.item(sel[0], "values")[-1]  # 最后列存 path
+        if self.page == "image":
+            self._img_model = self.img_cache.get(pid)
+            self.selected = None
+            self._img_prefill_from_model(self._img_model)
+            self._refresh_recommend()
+            return
         st = self.st_cache.get(pid)
         if not st:
             return
@@ -866,20 +2167,27 @@ class App:
         self._refresh_recommend()
 
     def _fill_tree(self, models):
+        if self.page != "text":
+            return                       # 跨页竞态：非文字页时丢弃文字扫描回填（避免图片页被填成文字模型）
         self.tree.delete(*self.tree.get_children())
         self._sort_vals = {}
         for st in models:
-            kind = (f"MoE act≈{st.get('active_b',0):.0f}B" if st.get("is_moe") else "dense")
+            # 类型：MoE(激活B) / dense，叠加 MTP（内嵌 MTP 头 mtp_layers>0）
+            parts = [f"MoE{st.get('active_b',0):.0f}B" if st.get("is_moe") else "dense"]
+            if st.get("mtp_layers"):
+                parts.append("MTP")
+            kind = "·".join(parts)
             b = st.get("total_b", 0)
             layers = st.get("layers", 0)
+            fname = os.path.basename(st.get("path", "") or st.get("name", "?")).removesuffix(".gguf")
             iid = self.tree.insert("", "end",
-                                    values=(st.get("name", "?"),
+                                    values=(fname,
                                             f"{b:.0f}" if b else "-",
                                             kind,
                                             f"{st.get('file_gb',0):.1f}",
                                             str(layers) if layers else "-",
                                             st.get("path")))
-            self._sort_vals[iid] = {"name": st.get("name", "?"),
+            self._sort_vals[iid] = {"name": fname,
                                      "b": float(b or 0),
                                      "kind": kind,
                                      "gb": float(st.get("file_gb", 0) or 0),
@@ -938,6 +2246,10 @@ class App:
         sm = p.get("spec_draft_model", "")
         if sm in MTP_MAP:
             p["spec_draft_model"] = MTP_MAP[sm]
+        # lora: 同 spec_draft_model——显示名映射回全路径；default/off→""（FLAG_MAP 守卫省略旗标）
+        lm = p.get("lora", "")
+        if lm in LORA_MAP:
+            p["lora"] = LORA_MAP[lm]
         p["dynamic_moe"] = "on" if self.dm_var.get() else "off"
         return p
 
@@ -1007,6 +2319,12 @@ class App:
                                 if full == v:
                                     self.pv[k].set(disp)
                                     break
+                        # lora: 旧版/预设存过全路径 → 转显示名回显
+                        elif k == "lora" and v in LORA_MAP.values():
+                            for disp, full in LORA_MAP.items():
+                                if full == v:
+                                    self.pv[k].set(disp)
+                                    break
                         else:
                             self.pv[k].set(str(v))
                     except tk.TclError:
@@ -1015,7 +2333,7 @@ class App:
             self.ovr.delete("1.0", "end")
             self.ovr.insert("1.0", entry.get("override") or "")
             eng = entry.get("engine")
-            if eng in ("auto", "vanilla", "tosh"):
+            if eng in ("ik", "vanilla", "tosh", "auto"):
                 self.engine_var.set(eng)
             if "dynamic_moe" in saved:
                 self.dm_var.set(saved["dynamic_moe"] == "on")
@@ -1085,6 +2403,9 @@ class App:
                 menu.add_command(label=v, command=lambda v=v: var.set(v))
 
     def _refresh_recommend(self):
+        if self.page == "image":
+            self._refresh_recommend_image()
+            return
         self._update_ctv_candidates()
         st = self.selected
         if not st:
@@ -1092,6 +2413,15 @@ class App:
             self._cmd_available = False
             self._refresh_btns()
             return
+        # 自动判 MTP 头：无内嵌头(mtp_layers=0)且未配独立 MTP draft 文件时，选 mtp 会无效/崩 → 降级 off
+        if not st.get("mtp_layers") and "spec_type" in self.pv:
+            if str(self.pv["spec_type"].get()).strip() == "mtp":
+                _dm = str(self.pv["spec_draft_model"].get()).strip() if "spec_draft_model" in self.pv else ""
+                if _dm in ("", "default", "off", "auto", "不配置"):
+                    self.pv["spec_type"].set("off")
+                    self._log(f"⚠ {st.get('name','该模型')} 无内嵌 MTP 头且未配独立 MTP 文件（MTP draft -md）→ mtp 已自动关闭")
+                else:
+                    self._log(f"ℹ {st.get('name','该模型')} 无内嵌 MTP 头，改用独立 MTP 文件：{os.path.basename(_dm)}（--spec-draft-model）")
         hw = self.hw
         p = self._params()
         try:
@@ -1146,6 +2476,10 @@ class App:
         self.cmd.delete("1.0", "end")
         self.cmd.insert("1.0", cmd_str)
         self.cmd.config(state="disabled")
+        # --lora 引擎门控提示：仅 vanilla 支持；非 vanilla 选了 LoRA → 已剥掉（防 ik 拒载）
+        _lora_on = str(p.get("lora", "")).strip() not in ("", "off", "auto", "default", "不配置")
+        if _lora_on and engine != "vanilla":
+            self._log(f"ℹ --lora 仅 vanilla 引擎支持，当前 {engine} 已忽略该 LoRA（切 vanilla 才生效）")
 
         if hit_names:
             self.ovr_hint.config(
@@ -1181,8 +2515,12 @@ class App:
             lines.append("⚠ " + "; ".join(warns))
         if st.get("mmap_ok") is False:
             lines.append("警告: 该模型无法 mmap（NVMe/网络卷）→ 将整读入 RAM")
-        if engine == "tosh" and str(p.get("moe_cache_mib")) not in ("0", "auto", "default", "不配置", "") and str(p.get("moe_cache_cpu_share")) not in ("0.0", "auto", "default", "不配置", ""):
-            lines.append("注: tosh 引擎无 moe-cache-* 旗标，该两项不会出现在命令里")
+        if engine == "tosh" and str(p.get("moe_cache_mib")) not in ("0", "auto", "default", "不配置", ""):
+            lines.append("注: tosh 引擎无 moe-cache-mib 旗标，该项不会出现在命令里")
+        # vanilla + 设了 moe-cache-mib 但无 CPU 专家（全 GPU）→ 该 flag 已被 build_command 剔除，提示如何启用
+        if engine != "tosh" and str(p.get("moe_cache_mib")) not in ("0", "auto", "default", "不配置", "") \
+                and not recommend._has_cpu_experts(cmd):
+            lines.append("注: 已剔除 --moe-cache-mib（当前全专家在 GPU、无 -ncmoe/-cmoe，缓存无效会致加载失败）；要启用请在自定义框加 --n-cpu-moe N 或 cpu-moe=on")
         if self.dm_var.get() and st.get("is_moe"):
             n = "本机 dynamic-moe 规划器易因 VRAM/coverage 拒载，拒载后自动以 off 重试"
             if str(p.get("cpu_moe", "off")).strip() == "on":
@@ -1199,6 +2537,11 @@ class App:
 
     def _gen_cmd(self):
         """手动触发命令生成（刷新命令框）。若未选模型自动选第一个。"""
+        if self.page == "image":
+            # 图片页命令由 self._img_model 驱动；不做文字页的“自动补选”（补选会触发 prefill，把提示词重置成预填→被清空）
+            self._refresh_recommend()
+            self._log("已刷新命令")
+            return
         if not self.selected:
             # 自动补选：取 tree 第一个可见项
             children = self.tree.get_children()
@@ -1233,7 +2576,17 @@ class App:
     # ---------------- 配置另存（预设） / 导出 / 导入 ----------------
     def _current_state(self) -> dict:
         """捕获当前完整配置：参数面板 + 自定义覆盖 + 引擎 + 端口 + host + dynamic-moe。"""
+        if self.page == "image":
+            return {
+                "page": "image",
+                "img_model": self._img_model.get("name") if self._img_model else "",
+                "img_params": {k: self.ipv[k].get() for k in self.ipv},
+                "img_prompt": self.itext["prompt"].get("1.0", "end").strip(),
+                "img_neg": self.itext["neg"].get("1.0", "end").strip(),
+                "img_lora": {n: float(self.lora_chosen[n].get()) for n in self.lora_chosen},
+            }
         return {
+            "page": "text",
             "params": {k: v.get() for k, v in self.pv.items()},
             "override": self.ovr.get("1.0", "end").strip(),
             "engine": self.engine_var.get(),
@@ -1245,6 +2598,35 @@ class App:
     def _apply_state(self, state: dict):
         """把一份配置状态套到当前面板（预设/导入共用），再刷新命令。"""
         state = state or {}
+        if state.get("page") == "image" and self.page == "image":
+            self._restoring = True
+            try:
+                # 配方B 等：按 img_model 名从模型库找 → 预填 ① 变体 + LoRA 目录 + 默认 ②③
+                imname = state.get("img_model")
+                if imname:
+                    m = next((c for c in self.img_cache.values() if c.get("name") == imname), None)
+                    if m:
+                        self._img_model = m
+                        self._img_prefill_from_model(m)
+                for k, v in (state.get("img_params") or {}).items():
+                    if k in self.ipv:
+                        try:
+                            self.ipv[k].set(str(v))
+                        except tk.TclError:
+                            pass
+                self._set_img_text("prompt", state.get("img_prompt") or "")
+                self._set_img_text("neg", state.get("img_neg") or "")
+                chosen = state.get("img_lora")
+                if chosen is not None:
+                    self.lora_chosen = {}
+                    for n, v in (chosen or {}).items():
+                        self.lora_chosen[n] = tk.DoubleVar(value=float(v))
+                        self.lora_w_cache[n] = float(v)
+                    self._render_lora_chosen()
+            finally:
+                self._restoring = False
+            self._refresh_recommend()
+            return
         self._restoring = True
         try:
             params = state.get("params") or {}
@@ -1258,7 +2640,7 @@ class App:
             self.ovr.delete("1.0", "end")
             self.ovr.insert("1.0", state.get("override") or "")
             eng = state.get("engine")
-            if eng in ("auto", "vanilla", "tosh"):
+            if eng in ("ik", "vanilla", "tosh", "auto"):
                 self.engine_var.set(eng)
             if "dynamic_moe" in state:
                 self.dm_var.set(bool(state.get("dynamic_moe")))
@@ -1273,9 +2655,23 @@ class App:
     def _load_presets(self) -> dict:
         try:
             with open(PRESET_FILE, encoding="utf-8") as f:
-                return json.load(f)
+                presets = json.load(f)
         except Exception:
-            return {}
+            presets = {}
+        # 预置「配方B」（图片页）：z-image-turbo Q4_0 + 双 LoRA（pussy 0.8 / skin_texture 0.5）
+        # + 提示词/负向增补 + 1:1/1024/16/seed1234/euler。按页分离：仅图片页预设区显示。
+        if "配方B" not in presets:
+            presets["配方B"] = {
+                "page": "image",
+                "img_model": "z image turbo",
+                "img_recipe": "B",
+                "img_params": {"aspect": "1:1", "res": "1024", "cfg": "1.1",
+                               "sampler": "euler", "steps": "16", "seed": "1234", "format": "png"},
+                "img_prompt": "东亚女性，真实皮肤纹理，可见毛孔，自然质感",
+                "img_neg": "plastic, waxy, 塑料感、过度磨皮",
+                "img_lora": {"lora-pussy": 0.8, "zimage_skin_texture_v45": 0.5},
+            }
+        return presets
 
     def _save_presets(self, presets: dict):
         tmp = PRESET_FILE + ".tmp"
@@ -1284,14 +2680,17 @@ class App:
         os.replace(tmp, PRESET_FILE)
 
     def _refresh_preset_names(self):
-        names = sorted(self._load_presets().keys())
-        cur = self.preset_var.get()
+        allp = self._load_presets()
+        cur_page = self.page
+        names = sorted(n for n, v in allp.items() if (v or {}).get("page", "text") == cur_page)
+        curn = self.preset_var.get()
         self.preset_combo["values"] = names
-        if cur in names:
-            self.preset_combo.set(cur)
+        if curn in names:
+            self.preset_combo.set(curn)
         elif names:
             self.preset_combo.set(names[0])
-        self.preset_hint.config(text=f"{len(names)} 个预设" if names else "（无预设）")
+        self.preset_hint.config(text=(f"{len(names)} 个{'图片' if cur_page == 'image' else '文字'}预设")
+                                 if names else "（无预设）")
 
     def _preset_load(self):
         name = self.preset_var.get().strip()
@@ -1304,7 +2703,10 @@ class App:
         self._save_state_entry()   # 若已选模型，顺带把套上的配置按模型落盘
 
     def _preset_save_as(self):
-        init = ((self.selected or {}).get("name") or "我的预设").replace(".gguf", "")
+        if self.page == "image":
+            init = (self._img_model.get("name") if self._img_model else "图片配方")
+        else:
+            init = ((self.selected or {}).get("name") or "我的预设").replace(".gguf", "")
         name = simpledialog.askstring("另存预设", "预设名称（可跨模型复用）：",
                                      parent=self.root, initialvalue=init)
         if not name:
@@ -1398,6 +2800,9 @@ class App:
 
     def _run(self):
         # 点击层已拦截：仅在无存活进程时才会调用到这里
+        if self.page == "image":
+            self._run_image()
+            return
         if self.proc and self.proc.poll() is None:
             messagebox.showinfo("运行中", "已有进程在运行，请先停止。")
             return
@@ -1418,6 +2823,7 @@ class App:
             cmd_list = list(cmd)
         cmd_str = " ".join(cmd_list)
         self._last_cmd = cmd_str
+        self._running_bin = cmd_list[0]   # 记录在用引擎二进制（升级轮次删除时保护该版本目录）
         self._dynamic_moe_used = "--dynamic-moe on" in cmd_str
         self._log(f"启动: {cmd_str}")
         # 11-13 自愈：bind 前清掉占用端口的残留进程（上次会话孤儿/停不掉的 35B），
@@ -1628,6 +3034,15 @@ class App:
                     self._log(f"已载入 {len(self.st_cache)} 个模型")
                 elif item.startswith("OUT:"):
                     self._log(item[4:])
+                    # 出图步数进度：sd-cli 步进行 "... | CUR/TOT - Xit/s" → 预览区进度条 X/N 步
+                    import re as _re
+                    ms = _re.search(r'(\d+)\s*/\s*(\d+)\s*-\s*[\d.]+\s*it/s', item)
+                    if ms and hasattr(self, "img_prog") and self.page == "image":
+                        self._update_img_progress(int(ms.group(1)), int(ms.group(2)))
+                elif item.startswith("__IMG_PROGRESS__:"):
+                    _pr = item[len("__IMG_PROGRESS__:"):].split(":")
+                    if len(_pr) == 2 and hasattr(self, "img_prog"):
+                        self._update_img_progress(int(_pr[0]), int(_pr[1]))
                 elif item.startswith("HEALTH:"):
                     ok = item[7:] == "1"
                     # 状态机：HEALTH 健康 = 系统 ready（运行钮可点亮的门）
@@ -1644,6 +3059,54 @@ class App:
                     self.status.config(text="已退出", foreground="#666")
                     self._set_run_ui(False)
                     self._refresh_btns()
+                elif item.startswith("__UPG_INFO__:"):
+                    # 升级检查完且本地已最新 → 刷新版本标签、恢复按钮（不下载）
+                    info = json.loads(item[len("__UPG_INFO__:"):])
+                    self._upg_label(info)
+                    self._upgrading = False
+                    self.upg_btn.config(state="normal")
+                elif item.startswith("__UPG_ASK__:"):
+                    # 有比本地新的版本 → 刷新标签 + 主线程弹版本选择框
+                    info = json.loads(item[len("__UPG_ASK__:"):])
+                    self._upg_label(info)
+                    self._ask_upgrade(info)
+                elif item.startswith("__UPG_FAIL__:"):
+                    msg = item[len("__UPG_FAIL__:")]
+                    self._log(f"[升级] {msg}")
+                    self.up_ver_lbl.config(text="已中断: " + msg[:36])
+                    self._upgrading = False
+                    self.upg_btn.config(state="normal")
+                elif item.startswith("__UPG_DONE__:"):
+                    # 安装成功 → 配置 vanilla_bin 指向新版（服务即指向新版本）+ engbar 回显
+                    d = json.loads(item[len("__UPG_DONE__:"):])
+                    cfg = _load_config()
+                    cfg["vanilla_bin"] = d["path"]
+                    _save_config(cfg)
+                    self._refresh_engbar()   # 内部同步模块全局 VANILLA_ABS + recommend.VANILLA_BIN（免重启）
+                    self._refresh_recommend()   # 立即重生成命令 → cmd 框即刻指向新引擎（不必重启 app）
+                    self._log(f"[升级] ✅ 已安装 b{d['num']}: {d['path']}（vanilla_bin 已更新，运行即新版）")
+                    self.up_ver_lbl.config(text=f"已安装 b{d['num']} · 指向新版")
+                    self._upgrading = False
+                    self.upg_btn.config(state="normal")
+                elif item.startswith("__IMG_SCAN_DONE__:"):
+                    self._fill_tree_image(json.loads(item[len("__IMG_SCAN_DONE__:"):]))
+                    self._log(f"[图片] 已载入 {len(self.img_cache)} 个文生图模型")
+                elif item.startswith("__IMG_DONE__:"):
+                    _parts = item.split(":", 2)
+                    rc, path = _parts[1], _parts[2] if len(_parts) > 2 else ""
+                    self.proc = None
+                    self._ready = False
+                    self._set_run_ui(False)
+                    self._refresh_btns()
+                    if hasattr(self, "img_prog"):
+                        self._update_img_progress(1, 1, "完成 ✓" if path else f"失败 rc={rc}")
+                    if path:
+                        self._load_preview(path)
+                        self.status.config(text="已生成", foreground="#1a7f37")
+                        self._log(f"[图片] 完成(rc={rc}): {path}")
+                    else:
+                        self.status.config(text="已退出", foreground="#666")
+                        self._log(f"[图片] 生成结束 rc={rc}（未找到输出文件）")
                 elif item.startswith("__RETRY__:"):
                     retry_cmd = item[len("__RETRY__:"):].strip()
                     def do_retry():
