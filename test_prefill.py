@@ -5,7 +5,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import recommend
 import gguf_fast
 
-M = "/Volumes/CT-nvme/llama-bin-win-vulkan-x64/models"
+M = "/Volumes/CT/models"
 # 找 35B MoE
 target = None
 for p in sorted(os.listdir(M)):
