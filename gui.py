@@ -68,19 +68,39 @@ PRESET_FILE = os.path.join(BASE, "gui_presets.json")  # 命名预设（可跨模
 # 允许推荐计划写入"下拉表之外的具体数字"的项 → 用 Combobox（可下拉 + 手动输入）
 FREE_EDIT_KEYS = {"ngl", "threads", "spec_draft_model", "spec_draft_n_max", "spec_type", "mmproj", "mmproj_device", "lora"}
 
+def _is_full_mtp_model(h) -> bool:
+    """文件名带 mtp 的 gguf 是否其实是完整主模型（带内嵌 MTP 头，如 Bonsai-*-mtp），
+    而非独立 MTP draft 小头文件：size≥2GB 且 tensor≥500 且 layers≥16。
+    draft 头文件小（~1-2GB、张量/层数有限）；误判最坏=完整小模型进库（仍可正常跑）。"""
+    return bool(h) and h.size_gb >= 2.0 and h.tensor_count >= 500 and (h.layers or 0) >= 16
+
+
 def _build_mtp_cands(models_dir: str) -> tuple:
     """返回 (MTP_CANDS, MTP_DISPLAY, MTP_MAP)。
     MTP 独立 draft 文件自动识别（同视觉塔逻辑）：文件名含 'mtp'（大小写不敏感）即命中，
     覆盖 mtpdraft-* / *-MTP* / *-mtp.gguf 等命名；SKIP 中的附属文件除外。
+    完整模型（带内嵌 MTP 头，如 Bonsai-*-mtp，11-27 主人报缺失）不进 draft 候选。
     显示名截断 30 字符，MTP_MAP 显示名→全路径；default/off → 空串（省略 --spec-draft-model）。
     目录不存在时返回空候选，不抛异常。"""
     empty_map = {"default": "", "off": ""}
     if not os.path.isdir(models_dir):
         return [], ["off"], empty_map
-    cands = sorted(os.path.join(models_dir, b) for b in os.listdir(models_dir)
-                   if b.lower().endswith(".gguf") and not b.startswith(".")
-                   and "mtp" in b.lower()
-                   and not any(s in b.lower() for s in SKIP if s != "mtp"))
+    cands = []
+    for b in sorted(os.listdir(models_dir)):
+        if not b.lower().endswith(".gguf") or b.startswith("."):
+            continue
+        if "mtp" not in b.lower():
+            continue
+        if any(s in b.lower() for s in SKIP if s != "mtp"):
+            continue
+        p = os.path.join(models_dir, b)
+        try:
+            h0 = gguf_fast.parse_gguf_header(p)
+        except Exception:
+            h0 = None
+        if _is_full_mtp_model(h0):
+            continue   # 完整主模型 → 主模型库（scan_models 收），不作 draft 候选
+        cands.append(p)
     m_map = {os.path.basename(p)[:30]: p for p in cands}
     m_map["default"] = ""
     m_map["off"] = ""
@@ -168,10 +188,22 @@ def scan_models(models_dir: str = None) -> list:
     out = []
     for p in sorted(glob.glob(os.path.join(models_dir, "*.gguf"))):
         b = os.path.basename(p)
-        if any(s in b.lower() for s in SKIP):
+        bl = b.lower()
+        if any(s in bl for s in SKIP if s != "mtp"):
             continue
+        h = None
+        if "mtp" in bl:
+            # 文件名带 mtp：完整主模型（带内嵌 MTP 头，如 Bonsai-*-mtp）保留进主模型库；
+            # 小 MTP draft 头文件（mtpdraft-* 等）仍排除（11-27 主人报完整模型被误杀）
+            try:
+                h = gguf_fast.parse_gguf_header(p)
+            except Exception:
+                continue
+            if not _is_full_mtp_model(h):
+                continue
         try:
-            h = gguf_fast.parse_gguf_header(p)
+            if h is None:
+                h = gguf_fast.parse_gguf_header(p)
             st = recommend.model_stats(h)
         except Exception as e:
             st = {"name": b, "path": p, "file_gb": 0, "is_moe": False,
@@ -690,6 +722,10 @@ class App:
         ttk.Entry(engbar, textvariable=self.vanilla_var).pack(side="left", fill="x", expand=True, padx=(0, 2))
         ttk.Button(engbar, text="…", width=3,
                    command=lambda: self._browse_engine("vanilla")).pack(side="left", padx=(0, 6))
+        # llama.cpp 联网升级按钮：上移到 vanilla 行尾（原 upgbar 整行删除）
+        self.upg_btn = ttk.Button(engbar, text="检查并升级", width=12,
+                                  command=self._on_upgrade_click)
+        self.upg_btn.pack(side="left", padx=(0, 6))
         ttk.Label(engbar, text="tosh:", width=6, anchor="w").pack(side="left")
         self.tosh_var = tk.StringVar(value=TOSH_ABS)
         ttk.Entry(engbar, textvariable=self.tosh_var).pack(side="left", fill="x", expand=True, padx=(0, 2))
@@ -702,21 +738,6 @@ class App:
                    command=lambda: self._browse_engine("ik")).pack(side="left", padx=(0, 6))
         ttk.Button(engbar, text="应用", width=5,
                    command=self._apply_engbar).pack(side="left")
-
-        # llama.cpp 联网升级行（11-19）：查 GitHub 最新/稳定 → 下载到 bin/llama-bNNNN/
-        # → 配置 vanilla_bin 指向新版（服务即指向新版本）；轮次删除旧版只留最近 1 个。
-        upgbar = ttk.Frame(root)
-        upgbar.pack(fill="x", padx=8, pady=(0, 2))
-        self.upgbar = upgbar
-        self._track_row(upgbar, fill="x", padx=8, pady=(0, 2))
-        ttk.Label(upgbar, text="llama 升级:", width=11, anchor="w").pack(side="left")
-        self.up_ver_lbl = tk.Label(upgbar, text="未检查", anchor="w", padx=6,
-                                    bg="#e8edf5", fg="#16202e",
-                                    font=("Menlo", 11), relief="flat")
-        self.up_ver_lbl.pack(side="left", fill="x", expand=True)
-        self.upg_btn = ttk.Button(upgbar, text="检查并升级", width=12,
-                                  command=self._on_upgrade_click)
-        self.upg_btn.pack(side="left", padx=(0, 4))
 
         # 模型库路径配置条
         dirbar = ttk.Frame(root)
@@ -833,14 +854,14 @@ class App:
                  ["default", "auto", "4", "6", "8", "12"], "8"),
                 ("cpu_moe", "cpu-moe",
                  ["default", "off", "on"], "off"),
+                ("ncpu_moe", "-ncmoe",
+                 ["default", "auto", "0", "8", "16", "24", "32", "40", "48"], "default"),
                 ("moe_cache_mib", "moe-cache-mib",
                  ["default", "0", "512", "1024", "1536", "2048", "2560", "3072", "3584", "4096"], "0"),
                 ("batch", "batch -b",
                  ["default", "256", "512", "1024", "2048", "4096"], "512"),
                 ("ubatch", "ubatch -ub",
                  ["default", "256", "512", "1024", "2048"], "512"),
-                ("no_warmup", "no-warmup",
-                 ["default", "auto", "off", "on"], "auto"),
                 ("mmproj", "视觉塔 -mm",
                  ["default", "off"] + MMPROJ_DISPLAY[1:], "off"),
                 ("mmproj_device", "--mmproj-device",
@@ -1263,7 +1284,7 @@ class App:
             self.left.pack(side="top", fill="x")
         else:
             self.left.pack(side="top", fill="both", expand=True)
-        active = ([self.engbar, self.upgbar, self.f_eng, self.f_p, self.f_ovr, self.logf]
+        active = ([self.engbar, self.f_eng, self.f_p, self.f_ovr, self.logf]
                   if page == "text"
                   else [self.img_engbar, self.f_eng_img, self.f_img_top, self.f_img_bot, self.img_previewf])
         # 稳定锚点：每个 page-frame 归位到它 build 时的精确槽位（before= 其后驱共享帧）——
@@ -1271,7 +1292,7 @@ class App:
         #   参数区(f_eng/f_p 文字 · f_eng_img/f_img_top/f_img_bot 图片) → 预设行 f_ps 上
         #   自定义覆盖 f_ovr（文字专属） → 运行行 acts 上
         #   side=bottom 的 logf/img_previewf 是左列唯一底栏，默认 pack 即可
-        anchor = {self.engbar: self.dirbar, self.upgbar: self.dirbar,
+        anchor = {self.engbar: self.dirbar,
                   self.img_engbar: self.dirbar,
                   self.f_eng: self.f_ps, self.f_p: self.f_ps,
                   self.f_eng_img: self.f_ps, self.f_img_top: self.f_ps, self.f_img_bot: self.f_ps,
@@ -2017,13 +2038,13 @@ class App:
         self.q.put("__UPG_ASK__:" + json.dumps(info, ensure_ascii=False))
 
     def _upg_label(self, info: dict):
-        """升级行版本标签：本地 bX · 稳定 bY · 最新 bZ（缺项省略）。"""
+        """升级行版本标签：本地 bX · 稳定 bY · 最新 bZ（缺项省略）。现在写在按钮文本。"""
         seg = []
         seg.append(f"本地 b{info['cur_num']}" if info.get("cur_num") else "本地未知")
         if info.get("stable_num"):
             seg.append(f"稳定 b{info['stable_num']}")
         seg.append(f"最新 b{info['latest_num']}")
-        self.up_ver_lbl.config(text=" · ".join(seg))
+        self.upg_btn.config(text=" · ".join(seg))
 
     def _ask_upgrade(self, info: dict):
         """主线程：选版本安装（最新；稳定高于本地时才给）。取消 = __UPG_FAIL__ 收尾。"""
@@ -2251,6 +2272,11 @@ class App:
         if lm in LORA_MAP:
             p["lora"] = LORA_MAP[lm]
         p["dynamic_moe"] = "on" if self.dm_var.get() else "off"
+        # 11-29 主人定规：生成指令默认写入 --cache-reuse 256（server 侧 KV 缓存复用，
+        # 多轮/长共享前缀对话提速）。面板无控件（保持 11-19 面板清规）；用户可用
+        # 自定义参数框 --cache-reuse N 覆盖（同名族去重，用户值胜出）；clear 模式
+        # （无任何自动参数）与 ik 引擎（不支持该旗标，build_command 自动剥）不受影响。
+        p["cache_reuse"] = "256"
         return p
 
     def _on_ovr_edit(self, _e=None):
@@ -2428,14 +2454,20 @@ class App:
             ctx = int(p["ctx"])
         except (ValueError, tk.TclError):
             ctx = 65536
-        ncmoe = None
-        # 11-5 规范：n-cpu-moe 数字参数已删除；cpu_moe=on（专家全上 CPU）时按满层数估算
-        if str(p.get("cpu_moe", "off")).strip() == "on" and st.get("layers"):
-            ncmoe = int(st["layers"])
         # K/V 拆分后取 K 侧为代表性量化（缺省时回退旧键 cache_type）
         kv = p.get("cache_type_k") or p.get("cache_type") or "q8_0"
-        plan = recommend.recommend(st, hw, ctx=ctx,
-                                   kv_type=kv, ncmoe=ncmoe)
+        # 面板 -ncmoe 数字项：显式指定时传给推荐引擎做 OOM 估算；default/auto → 不传（引擎自动算）
+        ncmoe = None
+        ncpu_moe_val = str(p.get("ncpu_moe", "default")).strip()
+        if ncpu_moe_val not in ("", "default", "auto", "0", "不配置"):
+            try:
+                ncmoe = int(ncpu_moe_val)
+            except ValueError:
+                ncmoe = None
+        # 兼容旧逻辑：cpu_moe=on（专家全上 CPU）时按满层数估算
+        if ncmoe is None and str(p.get("cpu_moe", "off")).strip() == "on" and st.get("layers"):
+            ncmoe = int(st["layers"])
+        plan = recommend.recommend(st, hw, ctx=ctx, kv_type=kv, ncmoe=ncmoe)
 
         engine, binary, eng_notes = self._resolve_engine()
         eng_lines = list(eng_notes) if isinstance(eng_notes, (list, tuple)) else eng_notes.splitlines()
@@ -2500,8 +2532,6 @@ class App:
             lines.append("计划: " + plan["plan_notes"])
         if plan.get("swa_note"):
             lines.append(plan["swa_note"])
-        if plan.get("dynamic_moe_note"):
-            lines.append(plan["dynamic_moe_note"])
         cpu_moe_on = str(p.get("cpu_moe", "off")).strip() == "on"
         hints = [h for h in (plan.get("hints") or []) if h]
         if cpu_moe_on:  # --cpu-moe 全专家已上 CPU，OOM 提示不再适用
@@ -2515,17 +2545,17 @@ class App:
             lines.append("⚠ " + "; ".join(warns))
         if st.get("mmap_ok") is False:
             lines.append("警告: 该模型无法 mmap（NVMe/网络卷）→ 将整读入 RAM")
-        if engine == "tosh" and str(p.get("moe_cache_mib")) not in ("0", "auto", "default", "不配置", ""):
-            lines.append("注: tosh 引擎无 moe-cache-mib 旗标，该项不会出现在命令里")
-        # vanilla + 设了 moe-cache-mib 但无 CPU 专家（全 GPU）→ 该 flag 已被 build_command 剔除，提示如何启用
-        if engine != "tosh" and str(p.get("moe_cache_mib")) not in ("0", "auto", "default", "不配置", "") \
+        # 设了 moe-cache-mib 但无 CPU 专家（全 GPU，无 -ncmoe N>0 / -cmoe）→ 该 flag 已被 build_command 剔除
+        if str(p.get("moe_cache_mib", "0")).strip() not in ("0", "auto", "default", "不配置", "") \
                 and not recommend._has_cpu_experts(cmd):
-            lines.append("注: 已剔除 --moe-cache-mib（当前全专家在 GPU、无 -ncmoe/-cmoe，缓存无效会致加载失败）；要启用请在自定义框加 --n-cpu-moe N 或 cpu-moe=on")
+            lines.append("注: 已剔除 --moe-cache-mib（当前全专家在 GPU、无 -ncmoe N>0/-cmoe，缓存无效会致加载失败）；要启用请在自定义框加 --n-cpu-moe N 或 cpu-moe=on")
         if self.dm_var.get() and st.get("is_moe"):
             n = "本机 dynamic-moe 规划器易因 VRAM/coverage 拒载，拒载后自动以 off 重试"
-            if str(p.get("cpu_moe", "off")).strip() == "on":
+            if cpu_moe_on:
                 n += "；且 --cpu-moe（专家全上 CPU）与 --dynamic-moe 语义冲突，建议 cpu-moe 选 off"
             lines.append("注: " + n)
+        if self.dm_var.get() and engine != "tosh":
+            lines.append(f"注: --dynamic-moe 仅 tosh 引擎支持，当前 {engine} 引擎已忽略该开关")
         # 过滤：不显示 "⚠"/"警告"/"清空模式" 开头的行（已进主日志）
         filtered = [ln for ln in lines if not ln.startswith(("⚠", "警告", "清空模式"))]
         oom_on = bool(plan.get("oom_risk")) and not cpu_moe_on
@@ -2814,6 +2844,15 @@ class App:
         self._auto_retried = False
         self._spawn(shlex.split(cmd_str))
 
+    def _spawn_env(self, bin_path):
+        """Popen 环境：继承 os.environ；tosh 二进制自动追加 TOSH_FA_AMD=1
+        （11-29 主人定规：AMD 机器上 tosh 引擎恒需手写 AMD FA 内核，并入引擎自动传递，
+        不设独立开关；vanilla/ik 不传）。显式单变量，非 b12650 已删的自动注入家族。"""
+        env = os.environ.copy()
+        if "tosh" in str(bin_path).lower():
+            env["TOSH_FA_AMD"] = "1"
+        return env
+
     def _spawn(self, cmd):
         # 兼容：cmd 可以是 list（推荐路径）或字符串（__RETRY__ 旧路径）
         if isinstance(cmd, str):
@@ -2825,6 +2864,7 @@ class App:
         self._last_cmd = cmd_str
         self._running_bin = cmd_list[0]   # 记录在用引擎二进制（升级轮次删除时保护该版本目录）
         self._dynamic_moe_used = "--dynamic-moe on" in cmd_str
+
         self._log(f"启动: {cmd_str}")
         # 11-13 自愈：bind 前清掉占用端口的残留进程（上次会话孤儿/停不掉的 35B），
         # 否则新 server 加载即失败。kill_port 只会命中 lsof 上该端口的监听者。
@@ -2833,9 +2873,17 @@ class App:
         except Exception:
             port = 8080
         self._last_port = port
+        # 11-29 绿灯修复：host 也在主线程捕获（后台线程 _health_poll 不得读 Tk 变量）
+        try:
+            host = self.host_var.get().strip() or "127.0.0.1"
+        except Exception:
+            host = "127.0.0.1"
         pids = kill_port(port)
         if pids:
             self._log(f"已先清理占用端口 {port} 的残留进程 PIDs {pids}")
+        env = self._spawn_env(cmd_list[0])
+        if "TOSH_FA_AMD" in env:
+            self._log("FA-AMD: tosh 引擎已自动传 TOSH_FA_AMD=1（AMD 手写 FA 内核）")
         try:
             # shell=False + start_new_session=True：self.proc 直接指向 llama-server，
             # os.killpg 能精准杀掉它（含其工作线程）。旧 shell=True 会让 self.proc
@@ -2844,7 +2892,7 @@ class App:
                 cmd_list, shell=False, cwd=BASE,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL, start_new_session=True,
-                text=True, bufsize=1)
+                text=True, bufsize=1, env=env)
         except Exception as e:
             self._log(f"[错误] 启动失败: {e}")
             return
@@ -2855,7 +2903,7 @@ class App:
         self._health_stop = False
         self._refresh_btns()          # 画灰（● 正在加载）；绿色由 _on_health 点亮
         threading.Thread(target=self._reader, daemon=True).start()
-        threading.Thread(target=self._health_poll, daemon=True).start()
+        threading.Thread(target=self._health_poll, args=(port, host), daemon=True).start()
         self._set_run_ui(True)
         self.status.config(text="运行中…", foreground="#c77700")
 
@@ -2874,12 +2922,12 @@ class App:
         rc = p.wait()
         self.q.put(f"PROC_EXIT:{rc}")
 
-    def _health_poll(self):
-        try:
-            port = int(self.port_var.get() or 8080)
-        except (ValueError, tk.TclError):
-            port = 8080
-        host = self.host_var.get().strip() or "127.0.0.1"
+    def _health_poll(self, port, host):
+        """健康轮询（后台线程）：port/host 由 _spawn 主线程捕获后作参传入——
+        11-29 绿灯故障根因：旧版在线程内读 self.port_var/host_var（Tk 变量），
+        非主线程 getvar 触发 RuntimeError 'main thread is not in main loop' →
+        线程启动即死 → HEALTH 事件永不入队 → UI 永卡"正在加载"，且间歇性
+        （"有时变绿有时不变"）。本线程全程零 Tk 变量访问。"""
         last_ok = None
         while not self._health_stop:
             p = self.proc      # 实时读取：dynamic-moe 自动重试换新进程后，盯住新进程继续轮询
@@ -2944,6 +2992,27 @@ class App:
             killed = kill_port(getattr(self, "_last_port", 8080))
             if killed:
                 self.q.put(f"OUT:\n[GUI] 已清理端口 {self._last_port} 残留（PID: {killed}）\n")
+        except Exception:
+            pass
+        # 11-29：VRAM 由 AMD 驱动异步回收（进程死后仍可能显示高占用 10-30s），
+        # 停止后报一次显存实况，让"内存没卸干净"可观测、可判断（非 shell 泄漏）
+        try:
+            import re as _re
+            out = subprocess.run(["ioreg", "-r", "-k", "PerformanceStatistics"],
+                                 capture_output=True, text=True, timeout=3).stdout
+            used = freev = None
+            for line in out.splitlines():
+                m1 = _re.search(r'"inUseVidMemoryBytes"\s*=\s*(\d+)', line)
+                m2 = _re.search(r'"vramFreeBytes"\s*=\s*(\d+)', line)
+                if m1:
+                    used = int(m1.group(1)) / 1073741824
+                if m2:
+                    freev = int(m2.group(1)) / 1073741824
+            if used is not None:
+                extra = f"，余 {freev:.1f} GiB" if freev is not None else ""
+                self.q.put(
+                    f"OUT:\n[GUI] 已停止。VRAM 现用 {used:.1f} GiB{extra}"
+                    f"（AMD 驱动异步回收中；再跑 35B 前请等显存降回）\n")
         except Exception:
             pass
         self.q.put("OUT:\n[GUI] 已停止\n")
@@ -3027,107 +3096,123 @@ class App:
         try:
             while True:
                 item = self.q.get_nowait()
-                if item == "__NOOP__":
-                    break
-                if item.startswith("__SCAN_DONE__"):
-                    self._fill_tree(json.loads(item[len("__SCAN_DONE__"):]))
-                    self._log(f"已载入 {len(self.st_cache)} 个模型")
-                elif item.startswith("OUT:"):
-                    self._log(item[4:])
-                    # 出图步数进度：sd-cli 步进行 "... | CUR/TOT - Xit/s" → 预览区进度条 X/N 步
-                    import re as _re
-                    ms = _re.search(r'(\d+)\s*/\s*(\d+)\s*-\s*[\d.]+\s*it/s', item)
-                    if ms and hasattr(self, "img_prog") and self.page == "image":
-                        self._update_img_progress(int(ms.group(1)), int(ms.group(2)))
-                elif item.startswith("__IMG_PROGRESS__:"):
-                    _pr = item[len("__IMG_PROGRESS__:"):].split(":")
-                    if len(_pr) == 2 and hasattr(self, "img_prog"):
-                        self._update_img_progress(int(_pr[0]), int(_pr[1]))
-                elif item.startswith("HEALTH:"):
-                    ok = item[7:] == "1"
-                    # 状态机：HEALTH 健康 = 系统 ready（运行钮可点亮的门）
-                    self._ready = ok
-                    if hasattr(self, "status"):
-                        self.status.config(
-                            text="READY" if ok else "运行中…",
-                            foreground="#1a7f37" if ok else "#c77700")
-                    self._refresh_btns()
-                elif item.startswith("PROC_EXIT:"):
-                    # 兼容旧切片写法：item[10:] 是字符串，不是索引
-                    self.proc = None
-                    self._ready = False        # 进程退出 → 不再 ready，运行钮恢复灰色
-                    self.status.config(text="已退出", foreground="#666")
-                    self._set_run_ui(False)
-                    self._refresh_btns()
-                elif item.startswith("__UPG_INFO__:"):
-                    # 升级检查完且本地已最新 → 刷新版本标签、恢复按钮（不下载）
-                    info = json.loads(item[len("__UPG_INFO__:"):])
-                    self._upg_label(info)
-                    self._upgrading = False
-                    self.upg_btn.config(state="normal")
-                elif item.startswith("__UPG_ASK__:"):
-                    # 有比本地新的版本 → 刷新标签 + 主线程弹版本选择框
-                    info = json.loads(item[len("__UPG_ASK__:"):])
-                    self._upg_label(info)
-                    self._ask_upgrade(info)
-                elif item.startswith("__UPG_FAIL__:"):
-                    msg = item[len("__UPG_FAIL__:")]
-                    self._log(f"[升级] {msg}")
-                    self.up_ver_lbl.config(text="已中断: " + msg[:36])
-                    self._upgrading = False
-                    self.upg_btn.config(state="normal")
-                elif item.startswith("__UPG_DONE__:"):
-                    # 安装成功 → 配置 vanilla_bin 指向新版（服务即指向新版本）+ engbar 回显
-                    d = json.loads(item[len("__UPG_DONE__:"):])
-                    cfg = _load_config()
-                    cfg["vanilla_bin"] = d["path"]
-                    _save_config(cfg)
-                    self._refresh_engbar()   # 内部同步模块全局 VANILLA_ABS + recommend.VANILLA_BIN（免重启）
-                    self._refresh_recommend()   # 立即重生成命令 → cmd 框即刻指向新引擎（不必重启 app）
-                    self._log(f"[升级] ✅ 已安装 b{d['num']}: {d['path']}（vanilla_bin 已更新，运行即新版）")
-                    self.up_ver_lbl.config(text=f"已安装 b{d['num']} · 指向新版")
-                    self._upgrading = False
-                    self.upg_btn.config(state="normal")
-                elif item.startswith("__IMG_SCAN_DONE__:"):
-                    self._fill_tree_image(json.loads(item[len("__IMG_SCAN_DONE__:"):]))
-                    self._log(f"[图片] 已载入 {len(self.img_cache)} 个文生图模型")
-                elif item.startswith("__IMG_DONE__:"):
-                    _parts = item.split(":", 2)
-                    rc, path = _parts[1], _parts[2] if len(_parts) > 2 else ""
-                    self.proc = None
-                    self._ready = False
-                    self._set_run_ui(False)
-                    self._refresh_btns()
-                    if hasattr(self, "img_prog"):
-                        self._update_img_progress(1, 1, "完成 ✓" if path else f"失败 rc={rc}")
-                    if path:
-                        self._load_preview(path)
-                        self.status.config(text="已生成", foreground="#1a7f37")
-                        self._log(f"[图片] 完成(rc={rc}): {path}")
-                    else:
-                        self.status.config(text="已退出", foreground="#666")
-                        self._log(f"[图片] 生成结束 rc={rc}（未找到输出文件）")
-                elif item.startswith("__RETRY__:"):
-                    retry_cmd = item[len("__RETRY__:"):].strip()
-                    def do_retry():
-                        if self._closing:
-                            return
-                        if self.proc is None:
-                            return          # 用户已停止/关闭，放弃重试
-                        if self.proc.poll() is None:
-                            self.root.after(300, do_retry)   # 等旧进程退出再换
-                            return
-                        self.cmd.config(state="normal")
-                        self.cmd.delete("1.0", "end")
-                        self.cmd.insert("1.0", retry_cmd)
-                        self.cmd.config(state="disabled")
-                        self._spawn(retry_cmd)
-                    do_retry()
-                else:
-                    self._log(item)
+                try:
+                    self._dispatch_event(item)
+                except Exception as e:
+                    # 泵异常安全（11-29）：单条坏事件（widget TclError/JSON 等）不得杀死
+                    # 整条 drain 循环——否则 after() 不再调度 → HEALTH/PROC_EXIT 全滞留
+                    # → UI 永久卡"正在加载"（主人 11-29 症状根因）。记录后继续排空。
+                    try:
+                        self._log(f"[泵错误] 事件处理失败 {item[:48]!r}: {type(e).__name__}: {e}（已跳过，泵存活）")
+                    except Exception:
+                        pass
         except queue.Empty:
             pass
-        self._poll_id = self.root.after(80, self._poll)
+        try:
+            self._poll_id = self.root.after(80, self._poll)
+        except tk.TclError:
+            self._closing = True   # root 已销毁，泵自然终止
+
+    def _dispatch_event(self, item: str):
+        """单条队列事件分发（原 _poll 内联 elif 链抽出，供 try/except 包裹）。"""
+        if item == "__NOOP__":
+            return
+        if item.startswith("__SCAN_DONE__"):
+            self._fill_tree(json.loads(item[len("__SCAN_DONE__"):]))
+            self._log(f"已载入 {len(self.st_cache)} 个模型")
+        elif item.startswith("OUT:"):
+            self._log(item[4:])
+            # 出图步数进度：sd-cli 步进行 "... | CUR/TOT - Xit/s" → 预览区进度条 X/N 步
+            import re as _re
+            ms = _re.search(r'(\d+)\s*/\s*(\d+)\s*-\s*[\d.]+\s*it/s', item)
+            if ms and hasattr(self, "img_prog") and self.page == "image":
+                self._update_img_progress(int(ms.group(1)), int(ms.group(2)))
+        elif item.startswith("__IMG_PROGRESS__:"):
+            _pr = item[len("__IMG_PROGRESS__:"):].split(":")
+            if len(_pr) == 2 and hasattr(self, "img_prog"):
+                self._update_img_progress(int(_pr[0]), int(_pr[1]))
+        elif item.startswith("HEALTH:"):
+            ok = item[7:] == "1"
+            # 状态机：HEALTH 健康 = 系统 ready（运行钮可点亮的门）
+            self._ready = ok
+            if hasattr(self, "status"):
+                self.status.config(
+                    text="READY" if ok else "运行中…",
+                    foreground="#1a7f37" if ok else "#c77700")
+            self._refresh_btns()
+        elif item.startswith("PROC_EXIT:"):
+            # 兼容旧切片写法：item[10:] 是字符串，不是索引
+            self.proc = None
+            self._ready = False        # 进程退出 → 不再 ready，运行钮恢复灰色
+            self.status.config(text="已退出", foreground="#666")
+            self._set_run_ui(False)
+            self._refresh_btns()
+        elif item.startswith("__UPG_INFO__:"):
+            # 升级检查完且本地已最新 → 刷新版本标签、恢复按钮（不下载）
+            info = json.loads(item[len("__UPG_INFO__:"):])
+            self._upg_label(info)
+            self._upgrading = False
+            self.upg_btn.config(state="normal")
+        elif item.startswith("__UPG_ASK__:"):
+            # 有比本地新的版本 → 刷新标签 + 主线程弹版本选择框
+            info = json.loads(item[len("__UPG_ASK__:"):])
+            self._upg_label(info)
+            self._ask_upgrade(info)
+        elif item.startswith("__UPG_FAIL__:"):
+            msg = item[len("__UPG_FAIL__:")]
+            self._log(f"[升级] {msg}")
+            self.upg_btn.config(text="已中断: " + msg[:36])
+            self._upgrading = False
+            self.upg_btn.config(state="normal")
+        elif item.startswith("__UPG_DONE__:"):
+            # 安装成功 → 配置 vanilla_bin 指向新版（服务即指向新版本）+ engbar 回显
+            d = json.loads(item[len("__UPG_DONE__:"):])
+            cfg = _load_config()
+            cfg["vanilla_bin"] = d["path"]
+            _save_config(cfg)
+            self._refresh_engbar()   # 内部同步模块全局 VANILLA_ABS + recommend.VANILLA_BIN（免重启）
+            self._refresh_recommend()   # 立即重生成命令 → cmd 框即刻指向新引擎（不必重启 app）
+            self._log(f"[升级] ✅ 已安装 b{d['num']}: {d['path']}（vanilla_bin 已更新，运行即新版）")
+            self.upg_btn.config(text=f"已安装 b{d['num']} · 指向新版")
+            self._upgrading = False
+            self.upg_btn.config(state="normal")
+        elif item.startswith("__IMG_SCAN_DONE__:"):
+            self._fill_tree_image(json.loads(item[len("__IMG_SCAN_DONE__:"):]))
+            self._log(f"[图片] 已载入 {len(self.img_cache)} 个文生图模型")
+        elif item.startswith("__IMG_DONE__:"):
+            _parts = item.split(":", 2)
+            rc, path = _parts[1], _parts[2] if len(_parts) > 2 else ""
+            self.proc = None
+            self._ready = False
+            self._set_run_ui(False)
+            self._refresh_btns()
+            if hasattr(self, "img_prog"):
+                self._update_img_progress(1, 1, "完成 ✓" if path else f"失败 rc={rc}")
+            if path:
+                self._load_preview(path)
+                self.status.config(text="已生成", foreground="#1a7f37")
+                self._log(f"[图片] 完成(rc={rc}): {path}")
+            else:
+                self.status.config(text="已退出", foreground="#666")
+                self._log(f"[图片] 生成结束 rc={rc}（未找到输出文件）")
+        elif item.startswith("__RETRY__:"):
+            retry_cmd = item[len("__RETRY__:"):].strip()
+            def do_retry():
+                if self._closing:
+                    return
+                if self.proc is None:
+                    return          # 用户已停止/关闭，放弃重试
+                if self.proc.poll() is None:
+                    self.root.after(300, do_retry)   # 等旧进程退出再换
+                    return
+                self.cmd.config(state="normal")
+                self.cmd.delete("1.0", "end")
+                self.cmd.insert("1.0", retry_cmd)
+                self.cmd.config(state="disabled")
+                self._spawn(retry_cmd)
+            do_retry()
+        else:
+            self._log(item)
 
 
 def main():
