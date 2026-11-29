@@ -1,4 +1,4 @@
-# llama-shell v0.2 — 三引擎 + 文生图页 + MTP 引擎感知
+# llama-shell v0.2 — 三引擎 + 文生图页 + MTP 引擎感知 + 40T 配方 + 绿灯修复
 
 > 轻量级 **Tkinter** GUI，封装 **llama.cpp 三引擎**（vanilla / ToshLLM / ik_llama.cpp）+ **本地文生图**（ToshLLM `sd-cli`）。模型浏览、硬件感知自动参数推荐、按模型持久化配置、文生图 LoRA 标签、联网升级。纯 Python、零第三方依赖，`python3 gui.py` 即跑。
 
@@ -30,15 +30,29 @@
 
 ### 默认参数（对所有模型统一）
 - `-t` 线程默认 **8**；`cache-ram` 默认 **8192**；`jinja` 默认 **on**；`reasoning`（思考）默认 **off**；agent / flash-attn / jinja 预填 on。
+- **生成指令默认写入 `--cache-reuse 256`**（server 侧 KV 缓存复用，多轮/长共享前缀对话提速），用户可在自定义参数框 `--cache-reuse N` 覆盖；ik 引擎自动剥除。
 
 ### 联网升级
 - llama.cpp 按 build（bXXXX 夜标签）下载 macOS 预编译件自动升级；引擎二进制升级后刷新免重启。
+
+### ToshLLM 40T/s 配方融合（11-29）
+- **ToshLLM app 加载 35B MoE 实测 40 tokens/s** 配置 1:1 落地预设 `35B·40T AMD (ToshLLM)`。
+- 核心：`--dynamic-moe on` + 显存装注意力/共享、专家放主机内存热缓存（`ncmoe=39`、`cache-ram=2048`、`cache-type-v=turbo4`）+ **`TOSH_FA_AMD=1` 环境变量**（手写 AMD Flash-Attention 内核）+ `-lm none` + `q8_0 KV` + `--cache-reuse 256 -np 2 -n 32768`。
+- `_spawn_env` 对 tosh 二进制**自动注入 `TOSH_FA_AMD=1`**（AMD 机器恒需，无独立开关）。
+
+### 绿灯故障根因修复（11-29）
+- 旧版 `_health_poll` 后台线程读 Tk 变量 `port_var/host_var` → macOS Tk 8.6 `RuntimeError: main thread is not in main loop` → 线程启动即死 → HEALTH 事件永不入队 → UI 永卡"正在加载"且间歇性。
+- 修法：`_spawn` 主线程捕获 `port`/`host` → 参数传入 `_health_poll(port, host)`，后台线程**零 Tk 变量访问**；回归测 `test_green_chain_headless` 锁死。
+
+### 停止后 VRAM 实况日志（11-29）
+- AMD 驱动**异步回收 VRAM**（进程死后显存仍显高 10-30s，**非 shell 泄漏**）。
+- `_reap` 末尾输出：`[GUI] 已停止。VRAM 现用 2.4 GiB，余 4.3 GiB（AMD 驱动异步回收中；再跑 35B 前请等显存降回）`，可观测、可判断。
 
 ---
 
 ## 🧪 质量保证
 ```bash
-python3 test_regression.py   # 回归门 33/0 PASS（图片页 / 三引擎 / 升级事件 / 无头 GUI / 状态持久化 / E2E）
+python3 test_regression.py   # 回归门 38/0 PASS（绿灯链路 / cache-reuse 默认 256 / 图片页 / 三引擎 / 升级事件 / 无头 GUI / 状态持久化 / E2E）
 ```
 
 ---
@@ -62,6 +76,7 @@ python3 gui.py
 ## ⚠️ 已知限制
 - **MiniMax-H3-Image**：当前 ToshLLM build（master-920）`get sd version` 检测不过 → H3 出图暂不可用（等上游 stable-diffusion.cpp 支持后升级）。
 - **inkling2-mini LoRA**：仅 **vanilla** 引擎可叠（ik fork 报 `token_embd.weight` 形状错）；需架构匹配的基座。
+- **ToshLLM app 0.88.1 版本旧**，无法加载现代 GGUF（GLM-4/Qwen3 等报 `model loading error`），此预设仅适用兼容模型；需新模型时回退 vanilla/ik。
 - 本机 Intel i5-12400F + AMD RX 6600 XT 8GB + 32GB RAM 实测；其它硬件按 GUI 顶部硬件监控调整。
 
 ---
