@@ -55,7 +55,7 @@ cd llama-shell
 # 3. 配置路径 (首次运行会弹窗引导，或手动编辑)
 cat > llama-shell-config.json <<'EOF'
 {
-  "models_dir": "/Volumes/CT-nvme/llama-bin-win-vulkan-x64/models",
+  "models_dir": "/Volumes/CT-nvme/models",
   "vanilla_bin": "/Users/dx/llama-shell/bin/llama-b12212/llama-server",
   "tosh_bin": "/Applications/ToshLLM.app/Contents/Resources/bin/llama-server"
 }
