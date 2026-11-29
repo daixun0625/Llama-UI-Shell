@@ -158,13 +158,21 @@ QUANT_BYTES = {
     1: 2.0, 2: 0.56, 3: 0.56, 7: 1.06, 13: 0.44, 14: 0.55, 15: 0.57,
     16: 0.67, 17: 0.69, 18: 0.81, 31: 0.53, 32: 2.0, 38: 0.50, 39: 0.56,
     42: 1.0,
+    # 2026 新量化（Bonsai 实测：PQ2_0=85B/320、PTQ1_0=70B/320，11-27）
+    141: 0.27, 143: 0.22,
 }
 
 
 def model_stats(h) -> dict:
     """把 gguf_fast.ModelHeader 归纳成推荐引擎需要的量。"""
-    file_gb = h.tensor_bytes / GiB
-    expert_gb = h.expert_bytes / GiB
+    # file_gb = 磁盘实际大小（加载占用量）。不再用 tensor_bytes——新量化类型
+    # （如 PQ2_0/PTQ1_0）曾致 tensor walk 漏算（Bonsai 6.98G 被算成 0.32G，11-27 修复）
+    file_gb = h.size_gb
+    # tensor walk 漏算（unknown 量化计 0 字节）时，按磁盘/已算比例放大 expert/other，保住切分比
+    scale = 1.0
+    if h.tensor_bytes > 0 and h.tensor_bytes < 0.9 * file_gb * GiB:
+        scale = file_gb * GiB / h.tensor_bytes
+    expert_gb = h.expert_bytes * scale / GiB
     layers = h.layers or 0
     is_moe = (h.expert_tensor_count > 0) or (h.expert_count > 0)
     raw_name = h.model_name or ""
@@ -183,7 +191,7 @@ def model_stats(h) -> dict:
         act = tot * 0.11
     kv_bpt = getattr(h, "kv_bytes_per_token_f16", 0)
     ssm_state_gb = getattr(h, "ssm_state_bytes", 0) / GiB
-    other_gb = h.other_bytes / GiB
+    other_gb = h.other_bytes * scale / GiB
     return {"name": name, "path": getattr(h, "path", ""), "file_gb": file_gb,
             "expert_gb": expert_gb, "other_gb": other_gb,
             "layers": layers, "is_moe": is_moe,
@@ -365,6 +373,8 @@ FLAG_MAP = {
     # CPU / MoE
     "threads": lambda v: ["--threads", str(v)] if str(v).strip() not in ("", "auto", "default", "不配置") else None,
     "cpu_moe": lambda v: ["--cpu-moe"] if str(v).strip() == "on" else None,
+    # -ncmoe 数字面板项：显式指定 N 时下发 --n-cpu-moe N；default/auto/0/空 不下发（二进制自身默认 auto）
+    "ncpu_moe": lambda v: ["--n-cpu-moe", str(v)] if str(v).strip() not in ("", "0", "auto", "default", "不配置") else None,
     "moe_cache_mib": lambda v: ["--moe-cache-mib", str(v)] if str(v).strip() not in ("0", "", "default", "不配置") else None,
     "moe_cache_cpu_share": lambda v: ["--moe-cache-cpu-share", str(v)] if str(v).strip() not in ("0", "0.0", "", "default", "不配置") else None,
     # 直传型数值参数：选 "default"/"不配置"/空 时同样必须省略 flag（llama-server 用自身默认值），
@@ -536,12 +546,11 @@ def _is_ik_binary(binary: str) -> bool:
 
 def build_command(st: dict, hw: Hardware, plan: dict, binary: str,
                   port: int = 8080, host: str = "127.0.0.1", extra: list | None = None,
-                  dynamic_moe: bool = False,
                   params: dict | None = None,
                   override_args: str = "",
                   clear_mode: str = "override") -> list:
     """把 plan 翻译成 llama-server 参数（本地自动探测最高 bin/llama-b*；llama-server / llama-cli 通用）；
-    tosh 二进制缺 moe-cache-* 旗标时自动省略。
+    --dynamic-moe 开关仅 tosh 系引擎下发；moe-cache-* 等 CPU 专家旗标由 FLAG_MAP 统一下发（高级用途，面板已无控件）。
     clear_mode:
       - "override"（默认）：框架 + 面板参数（default 跳过）+ 用户 override（去重）
       - "clear"：仅框架（binary -m 模型 --host --port）+ 用户 override，**无任何自动参数**"""
@@ -557,7 +566,6 @@ def build_command(st: dict, hw: Hardware, plan: dict, binary: str,
     _lora_v = str(p.get("lora", "")).strip()
     if _lora_v not in ("", "off", "auto", "default", "不配置") and (_is_ik_binary(binary) or "ToshLLM" in binary):
         p.pop("lora", None)
-    cmoe_on = p.get("cpu_moe") == "on"
     # ngl：面板可显式指定（含预填的具体数字）；auto 时按 plan 走；default 不下发
     ngl_param = str(p.get("ngl", "auto")).strip()
     ngl_skip = ngl_param in ("", "default", "不配置")
@@ -597,14 +605,14 @@ def build_command(st: dict, hw: Hardware, plan: dict, binary: str,
         p = dict(p)
         p["spec_type"] = "mtp:n_max=1,p_min=0.0" if _is_ik_binary(binary) else "draft-mtp"
     spec_on = str(p.get("spec_type", "off")).strip() not in ("", "off", "none", "default", "不配置")
-    is_tosh = "ToshLLM" in binary
+    # --dynamic-moe 仅 tosh 系二进制支持（ToshLLM.app / b12650-tosh 等）；vanilla/ik 忽略该开关
+    tosh_family = "tosh" in binary.lower()
+    cmoe_on = str(p.get("cpu_moe", "off")).strip() == "on"
     for key, val in p.items():
-        if key == "dynamic_moe" and not is_tosh:
-            continue
-        if key in ("moe_cache_mib", "moe_cache_cpu_share") and is_tosh:
-            continue  # ToshLLM 二进制无 moe-cache-* 旗标（help 实测）
         if key in ("spec_draft_model", "spec_draft_n_max", "spec_draft_cache_type_k", "spec_draft_cache_type_v") and not spec_on:
             continue  # MTP/投机解码关闭时不单独下发 draft 参数（含 draft cache 类型）
+        if key == "dynamic_moe" and not tosh_family:
+            continue  # --dynamic-moe 仅 tosh 引擎，vanilla/ik 下发会报未知旗标
         if key == "ncpu_moe" and cmoe_on:
             continue  # --cpu-moe 已含全部专家上 CPU，-ncmoe 冗余
         fn = FLAG_MAP.get(key)
@@ -715,16 +723,6 @@ def engine_binary(engine: str) -> str:
 CTX_PREFILL_CANDS = [65536, 32768, 16384, 8192, 4096]
 
 
-def _moe_cache_mib_from_hints(hints) -> str:
-    """从 hint 文本提取 --moe-cache-mib 上限（MiB）。无缓存余量则返回 ''。"""
-    import re
-    for h in hints or []:
-        m = re.search(r"--moe-cache-mib\s*≤\s*(\d+)", h)
-        if m:
-            return m.group(1)
-    return ""
-
-
 def prefill(st: dict, hw: Hardware, kv_type: str = "q8_0") -> dict:
     """每模型自动优化预填值：尽量把模型/专家装进显存（提速），并取装得下的最大 ctx。
     返回面板 key 的 dict，GUI 在模型无持久记录时以它作 *可编辑* 默认值。
@@ -736,7 +734,7 @@ def prefill(st: dict, hw: Hardware, kv_type: str = "q8_0") -> dict:
       32GB RAM budget (72%−2G=21 GiB) 够 ctx=65536 q8_0
     - threads = 物理核数（i5-12400F → 6）比逻辑核更稳
     - MoE 大 ctx 开 flash-attn（省 KV 显存）；dense 小 ctx 交给 auto
-    - MoE：-ngl 999 + --n-cpu-moe N；moe_cache_mib 有值时配 moe_cache_cpu_share=0.5
+    - MoE：-ngl 999；OOM 风险降级为 estimate() 的 oom_risk 提示（用户手动加 --n-cpu-moe N）
     - dense 全显存存得下 → -ngl=全部层数；存不下(cpu_partial) → -ngl=一半
     """
     chosen = None
@@ -776,17 +774,13 @@ def prefill(st: dict, hw: Hardware, kv_type: str = "q8_0") -> dict:
         "batch": _batch,
         "ubatch": _ubatch,
         "cache_ram": "8192",     # 长上下文前缀复用缓存上限（MiB，是上限非预占）
-        "cpu_moe": "off",
         "agent": "on",
         "jinja": "on",
     }
+    # MoE 一律 -ngl 999（全层上 GPU）；--n-cpu-moe 由 estimate() 的 oom_risk 提示，
+    # 用户需要时手动加进自定义参数框（11-13 定规，不自动注入）
     if st.get("is_moe"):
         pre["ngl"] = "999"
-        # 11-5 起面板无 n-cpu-moe 数字参数；11-13 定规后 build_command 不再自动
-        # 注入 --n-cpu-moe（OOM 风险见 estimate() 的 oom_risk 提示，用户手动加自定义框）
-        mib = _moe_cache_mib_from_hints(p.get("hints"))
-        if mib:
-            pre["moe_cache_mib"] = mib
     else:
         ngl = p.get("n_gpu_layers", 0)
         if ngl > 0:
