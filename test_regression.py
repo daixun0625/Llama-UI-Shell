@@ -104,7 +104,7 @@ def test_recommend_moe_clamps_ncmoe():
 
 
 # ============== prefill ==============
-def test_prefill_moe_uses_ngl999_ncmoe():
+def test_prefill_moe_uses_ngl999():
     hw = recommend.detect_hardware()
     st = {"name": "test", "path": "/tmp/test.gguf", "file_gb": 5.0, "is_moe": True,
           "total_b": 7, "active_b": 7, "layers": 32, "kv_bpt": 1024*1024,
@@ -112,8 +112,10 @@ def test_prefill_moe_uses_ngl999_ncmoe():
           "ssm_layers": 0, "expert_count": 8, "active_experts": 2, "mtp_layers": 0}
     pre = recommend.prefill(st, hw)
     assert pre.get("ngl") == "999", f"MoE 预填 ngl 应为 999，实际 {pre.get('ngl')}"
-    assert "ncpu_moe" in pre or "cpu_moe" in pre
-    ok("Prefill: MoE → ngl=999 + ncpu_moe")
+    # 11-27 清理：预填不再带 MoE 残留（dynamic-moe 开关由用户手控，不自动灌值）
+    for k in ("ncpu_moe", "cpu_moe", "moe_cache_mib", "dynamic_moe"):
+        assert k not in pre, f"MoE 预填不应含 {k}: {pre}"
+    ok("Prefill: MoE → ngl=999（无 MoE 残留预填）")
 
 
 def test_prefill_dense_reject_gpu_ram_budget():
@@ -290,19 +292,27 @@ def test_build_cmd_moe_params_only_for_moe():
     ok("build_command: MoE 专用参数在 dense 模型下不报错（由用户自行决定）")
 
 
-def test_build_cmd_tosh_skips_moe_cache():
+def test_build_cmd_tosh_dynamic_moe_gate():
     hw = make_hw()
     st = make_st(is_moe=True)
     plan = recommend.recommend(st, hw, ctx=4096, kv_type="q8_0")
-    cmd = recommend.build_command(st, hw, plan, "/Applications/ToshLLM.app/Contents/Resources/bin/llama-server",
-                                  params={
-        "ngl": "auto", "cpu_moe": "on", "moe_cache_mib": "1024",
-        "moe_cache_cpu_share": "0.5", "ctx": "4096",
-    })
+    tosh_app = "/Applications/ToshLLM.app/Contents/Resources/bin/llama-server"
+    # tosh 系二进制 + dynamic_moe=on → 下发 --dynamic-moe on
+    cmd = recommend.build_command(st, hw, plan, tosh_app,
+                                 params={"ngl": "999", "ctx": "4096", "dynamic_moe": "on"})
     cmd_str = " ".join(cmd)
-    assert "--moe-cache-mib" not in cmd_str, "ToshLLM 无 moe-cache-mib 旗标"
-    assert "--moe-cache-cpu-share" not in cmd_str, "ToshLLM 无 moe-cache-cpu-share 旗标"
-    ok("build_command: ToshLLM 引擎自动省略 moe-cache-*")
+    assert "--dynamic-moe on" in cmd_str, f"tosh + dynamic_moe=on 应下发 --dynamic-moe: {cmd_str}"
+    # 非 tosh 引擎（vanilla）+ dynamic_moe=on → 开关被忽略（tosh 专属）
+    cmd2 = recommend.build_command(st, hw, plan, "llama-server",
+                                   params={"ngl": "999", "ctx": "4096", "dynamic_moe": "on"})
+    cmd2_str = " ".join(cmd2)
+    assert "--dynamic-moe" not in cmd2_str, f"vanilla 不应下发 --dynamic-moe: {cmd2_str}"
+    # moe-cache-* 现由 FLAG_MAP 统一下发（tosh app 实测支持该旗标）；有 CPU 专家时保留
+    cmd3 = recommend.build_command(st, hw, plan, tosh_app,
+                                   params={"ngl": "999", "ctx": "4096",
+                                           "cpu_moe": "on", "moe_cache_mib": "1024"})
+    assert "--moe-cache-mib 1024" in " ".join(cmd3)
+    ok("build_command: --dynamic-moe 仅 tosh 下发；moe-cache-* 走 FLAG_MAP（有 CPU 专家时保留）")
 
 
 def test_build_cmd_clear_mode_override():
@@ -457,6 +467,50 @@ def test_scan_models_skips_mtp():
     ok("模型库扫描: MTP draft 文件排除出主模型（SKIP 含 mtp）")
 
 
+def test_new_quant_tables():
+    """11-27 修复：PQ2_0/PTQ1_0（dt=142/143，320元素块）必须能算出张量字节，防 GB 漏算复发"""
+    import gguf_fast
+    assert gguf_fast._KBPP.get(142) == (320, 85), f"dt=142 (PQ2_0) 块大小缺失/错误: {gguf_fast._KBPP.get(142)}"
+    assert gguf_fast._KBPP.get(143) == (320, 70), f"dt=143 (PTQ1_0) 块大小缺失/错误: {gguf_fast._KBPP.get(143)}"
+    # 元素数→字节 正确性（块取整）
+    assert gguf_fast._tensor_bytes(142, 320) == 85
+    assert gguf_fast._tensor_bytes(143, 640) == 140
+    # 官方 gguf 库若落后，合并语义必须保住 142/143（11-27 修复的坑）
+    mdir = find_models_dir()
+    if mdir:
+        for f in ("Bonsai-2.5-27B-UNCENSORED-PQ2_0-mtp.gguf", "Ternary-Bonsai-2.5-27B-Uncensored-PTQ1_0.gguf"):
+            p = os.path.join(mdir, f)
+            if not os.path.exists(p):
+                continue
+            h = gguf_fast.parse_gguf_header(p)
+            ratio = h.tensor_bytes / max(1, int(h.size_gb * 1073741824))
+            assert ratio > 0.9, f"{f}: tensor_bytes 漏算（{ratio:.2f} < 0.9），GB 会显示错误"
+    ok("新量化表: PQ2_0/PTQ1_0 块大小在册（Bonsai tensor walk 不欠账）")
+
+
+def test_scan_models_full_mtp_main_model():
+    """11-27 主人报缺失：文件名带 mtp 的完整主模型（Bonsai-*-mtp）必须进主模型库，GB 正确"""
+    import gui as gui_mod
+    mdir = find_models_dir()
+    if not mdir:
+        print("  ⚠ 跳过: 无可用模型目录")
+        return
+    p = os.path.join(mdir, "Bonsai-2.5-27B-UNCENSORED-PQ2_0-mtp.gguf")
+    if not os.path.exists(p):
+        print("  ⚠ 跳过: 无 Bonsai-mtp 文件")
+        return
+    out = gui_mod.scan_models(mdir)
+    hit = [s for s in out if s.get("path") == p]
+    assert hit, "Bonsai-mtp（带 mtp 字样的完整模型）缺失于主模型库"
+    st = hit[0]
+    assert st["file_gb"] > 5.0, f"Bonsai-mtp file_gb 应为 ~7G，实际 {st['file_gb']}（GB 漏算复发?）"
+    assert st.get("mtp_layers") == 1, "Bonsai-mtp 应标内嵌 MTP 头"
+    # 完整模型不得出现在 MTP draft 候选
+    cands, _, _ = gui_mod._build_mtp_cands(mdir)
+    assert p not in cands, "Bonsai-mtp（完整模型）误入 MTP draft 候选"
+    ok(f"模型库: 带 mtp 字样的完整模型入库（{st['file_gb']:.1f}G, MTP头={st.get('mtp_layers')}）且不入 draft 候选")
+
+
 # ============== GUI 无头验证 ==============
 # ============== llama.cpp 联网升级（11-19） ==============
 def test_upgrade_pick_asset():
@@ -515,6 +569,135 @@ def test_upgrade_current_num():
     ok("升级: 本地现值解析（配置路径 b 号 → 本地 bin 最高号 → None）")
 
 
+def test_spawn_env_fa_amd():
+    """_spawn_env: tosh 二进制自动传 TOSH_FA_AMD=1（11-29 主人定规并入引擎，无独立开关）；vanilla/ik 不传"""
+    import os
+    import tkinter as tk
+    from tkinter import ttk
+    root = tk.Tk()
+    root.withdraw()
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from gui import App
+    app = App(root)
+    # 1) tosh 二进制 → 自动 TOSH_FA_AMD=1（无需开关）
+    app.engine_var.set("tosh")
+    env = app._spawn_env("/Applications/ToshLLM.app/Contents/Resources/bin/llama-server")
+    assert env.get("TOSH_FA_AMD") == "1", f"tosh 应自动传 TOSH_FA_AMD=1，实际 {env.get('TOSH_FA_AMD')}"
+    # 2) vanilla 二进制 → 不传
+    env = app._spawn_env("/x/llama-b12843/llama-server")
+    assert "TOSH_FA_AMD" not in env, f"vanilla 不应传 TOSH_FA_AMD，实际 {env.get('TOSH_FA_AMD')}"
+    # 3) ik 二进制（纯 CPU）→ 不传
+    env = app._spawn_env("/Volumes/CT/ik/bin/llama-server")
+    assert "TOSH_FA_AMD" not in env, "ik 不应传 TOSH_FA_AMD"
+    root.destroy()
+    ok("_spawn_env: tosh 自动 TOSH_FA_AMD=1；vanilla/ik 不传")
+
+
+def test_green_chain_headless():
+    """绿灯链路（11-29 根因修复）：_health_poll(port, host) 由主线程捕获参数传入，
+    后台线程零 Tk 变量访问（旧版线程内 port_var.get() 触发
+    RuntimeError 'main thread is not in main loop' → 线程启动即死 →
+    HEALTH 事件永不入队 → UI 永卡"正在加载"，且间歇性）。
+    假 /health(200) + 假活进程驱动真实 _health_poll 线程 + 真实泵 dispatch，不加载真模型。"""
+    import queue
+    import socket
+    import subprocess
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    import tkinter as tk
+    root = tk.Tk()
+    root.withdraw()
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from gui import App
+    app = App(root)
+    root.update()
+
+    class _H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    srv = HTTPServer(("127.0.0.1", port), _H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    dummy = subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL)
+    app.proc = dummy
+    app._health_stop = False
+    app._ready = False
+    app.q = queue.Queue()
+    threading.Thread(target=app._health_poll, args=(port, "127.0.0.1"),
+                     daemon=True).start()
+
+    ready = False
+    for _ in range(50):  # 最多 ~15s
+        root.update()
+        while True:
+            try:
+                item = app.q.get_nowait()
+            except queue.Empty:
+                break
+            app._dispatch_event(item)
+        if app._ready:
+            ready = True
+            break
+        time.sleep(0.3)
+
+    app._health_stop = True
+    dummy.terminate()
+    root.destroy()
+    assert ready, "_ready 未点亮（_health_poll→队列→dispatch 链路断）"
+    ok("绿灯链路: _health_poll(port,host) 后台线程零 Tk 变量访问，HEALTH:1 点亮 _ready")
+
+
+def test_cache_reuse_default_256():
+    """11-29 主人定规：GUI 生成指令默认写入 --cache-reuse 256（_params 注入）；
+    用户自定义参数框 --cache-reuse N 覆盖（同名族去重，用户值胜出）；
+    ik 引擎自动剥该旗标（不支持）"""
+    import tkinter as tk
+    root = tk.Tk()
+    root.withdraw()
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from gui import App
+    app = App(root)
+    root.update()
+    st = make_st()
+    hw = make_hw()
+    plan = recommend.recommend(st, hw, ctx=4096)
+    # 1) _params 默认注入 256（面板无 cache_reuse 控件）
+    p = app._params()
+    assert p.get("cache_reuse") == "256", \
+        f"_params 应注入 cache_reuse=256，实际 {p.get('cache_reuse')!r}"
+    # 2) 默认命令含 --cache-reuse 256
+    cmd = recommend.build_command(st, hw, plan, "llama-server", params=p)
+    assert "--cache-reuse" in cmd and cmd[cmd.index("--cache-reuse") + 1] == "256", \
+        f"默认命令应含 --cache-reuse 256: {cmd}"
+    # 3) 用户自定义框覆盖 → 用户值胜出且只出现一次
+    cmd2 = recommend.build_command(st, hw, plan, "llama-server",
+                                   params=p, override_args="--cache-reuse 512")
+    assert cmd2.count("--cache-reuse") == 1, f"覆盖后应只剩一个 --cache-reuse: {cmd2}"
+    assert cmd2[cmd2.index("--cache-reuse") + 1] == "512", \
+        f"用户自定义 --cache-reuse 512 应胜出: {cmd2}"
+    # 4) ik 引擎自动剥（纯 CPU fork 无该旗标）
+    cmd3 = recommend.build_command(st, hw, plan, "/Volumes/CT/ik/bin/llama-server",
+                                   params=p)
+    assert "--cache-reuse" not in cmd3, f"ik 引擎应剥 --cache-reuse: {cmd3}"
+    root.destroy()
+    ok("cache-reuse 默认 256: _params 注入，生成指令含 --cache-reuse 256；自定义框覆盖；ik 剥除")
+
+
 def test_gui_headless_37_params():
     import tkinter as tk
     from tkinter import ttk
@@ -524,7 +707,7 @@ def test_gui_headless_37_params():
     from gui import App
     app = App(root)
     root.update()
-    # 36 个参数（11-22 起：删 moe_cache_cpu_share + reasoning_format，由 38 → 36）
+    # 36 个参数（11-27 主人定：① 区原有参数数量不变，恢复 cpu_moe/ncpu_moe/moe_cache_mib 三项）
     assert len(app.pv) == 36, f"参数数量 {len(app.pv)} != 36"
     # 所有 OptionMenu 垫首 "default" + 自由编辑 Combobox width=12
     FREE_EDIT_KEYS = {"ngl", "threads", "mmproj", "mmproj_device",
@@ -540,7 +723,7 @@ def test_gui_headless_37_params():
             if key in FREE_EDIT_KEYS:
                 assert str(widget.cget("width")) == "12", f"{key} Combobox width != 12"
     root.destroy()
-    ok("GUI 无头: 38 参数、OptionMenu 垫首 default、Combobox width=12")
+    ok("GUI 无头: 36 参数、OptionMenu 垫首 default、Combobox width=12")
 
 
 def test_gui_button_bindings():
@@ -696,8 +879,10 @@ def test_syntax_check():
 # 故把建 Tk 的 4 项 GUI 测试各自放进独立子进程（全新 Tcl 解释器，贴生产语义），
 # 父进程只收集机器判定行 RESULT:PASS/FAIL/SKIP 并汇总计数，避免跨进程 Tcl 状态污染。
 GUI_SUBPROC = {"test_gui_headless_37_params", "test_gui_button_bindings",
-               "test_state_persistence_save_load", "test_gui_gen_command_click",
-               "test_gui_upgrade_row", "test_gui_image_page"}
+                "test_state_persistence_save_load", "test_gui_gen_command_click",
+                "test_gui_upgrade_row", "test_gui_image_page",
+                "test_spawn_env_fa_amd", "test_green_chain_headless",
+                "test_cache_reuse_default_256"}
 
 
 def _run_gui_in_subprocess(test_fn):
@@ -786,9 +971,8 @@ def test_gui_upgrade_row():
     from gui import App
     app = App(root)
     root.update()
-    # 升级行控件存在，按钮初始可用（ttk cget 返回 Tcl index 对象，须 str() 后比较）
+    # 升级按钮存在，初始可用（ttk cget 返回 Tcl index 对象，须 str() 后比较）
     assert getattr(app, "upg_btn", None) is not None, "缺升级按钮 upg_btn"
-    assert getattr(app, "up_ver_lbl", None) is not None, "缺版本标签 up_ver_lbl"
     assert str(app.upg_btn.cget("state")) == "normal", f"初始状态应 normal: {app.upg_btn.cget('state')!r}"
     info = {"cur_num": 12503, "stable_num": 12359, "latest_num": 12541,
             "latest_url": "https://example/x", "stable_url": "https://example/y",
@@ -813,21 +997,21 @@ def test_gui_upgrade_row():
     assert any("下载并安装" in t for t in _texts), f"弹窗缺「下载并安装」按钮: {_texts!r}"
     assert any(t.strip() == "取消" for t in _texts), f"弹窗缺「取消」按钮: {_texts!r}"
     tops[-1].destroy()
-    # __UPG_INFO__（本地已最新路径）：pump 刷新标签 + 恢复按钮
+    # __UPG_INFO__（本地已最新路径）：pump 刷新按钮文本 + 恢复按钮
     app.q.put("__UPG_INFO__:" + json.dumps(info))
     root.after(150)
     root.update()
-    assert "b12541" in app.up_ver_lbl.cget("text"), \
-        f"版本标签未刷新: {app.up_ver_lbl.cget('text')}"
-    # __UPG_FAIL__（下载/取消路径）：恢复按钮、清 _upgrading、标签显示中断
+    assert "b12541" in app.upg_btn.cget("text"), \
+        f"按钮文本未刷新: {app.upg_btn.cget('text')}"
+    # __UPG_FAIL__（下载/取消路径）：恢复按钮、清 _upgrading、按钮文本显示中断
     app._upgrading = True
     app.upg_btn.config(state="disabled")
     app.q.put("__UPG_FAIL__:网络超时")
     root.after(150)
     root.update()
     assert str(app.upg_btn.cget("state")) == "normal" and not app._upgrading, "FAIL 事件未恢复按钮"
-    assert "已中断" in app.up_ver_lbl.cget("text"), f"中断标签未更新: {app.up_ver_lbl.cget('text')}"
-    # __UPG_DONE__（安装成功路径）：写回 vanilla_bin + 刷新标签 + 恢复按钮，且不抛异常
+    assert "已中断" in app.upg_btn.cget("text"), f"中断按钮文本未更新: {app.upg_btn.cget('text')}"
+    # __UPG_DONE__（安装成功路径）：写回 vanilla_bin + 刷新按钮文本 + 恢复按钮，且不抛异常
     # （11-20 修：消费者缺切片冒号 → item[13] 单字符 '{' → JSONDecodeError）
     import gui
     saved_cfg = {}
@@ -842,8 +1026,8 @@ def test_gui_upgrade_row():
     root.update()
     assert saved_cfg.get("vanilla_bin") == "/Users/dx/llama-shell/bin/llama-b12541/llama-server", \
         f"__UPG_DONE__ 未写回 vanilla_bin: {saved_cfg!r}"
-    assert "已安装 b12541" in app.up_ver_lbl.cget("text"), \
-        f"DONE 标签未更新: {app.up_ver_lbl.cget('text')!r}"
+    assert "已安装 b12541" in app.upg_btn.cget("text"), \
+        f"DONE 按钮文本未更新: {app.upg_btn.cget('text')!r}"
     assert str(app.upg_btn.cget("state")) == "normal" and not app._upgrading, \
         "__UPG_DONE__ 未恢复按钮"
     root.destroy()
@@ -865,7 +1049,7 @@ def test_gui_image_page():
     app._set_page_visible("image"); root.update()
     assert app.page == "image"
     assert packed(app.f_img_top) and packed(app.f_img_bot) and packed(app.img_previewf) and packed(app.img_engbar), "图片帧未显示"
-    assert not packed(app.f_p) and not packed(app.logf) and not packed(app.upgbar), "文字帧/升级条应隐藏"
+    assert not packed(app.f_p) and not packed(app.logf), "文字帧/升级条应隐藏"
     # T2I 参数控件齐全
     for k in ("aspect","res","cfg","sampler","steps","seed","format","model","encoder","vae"):
         assert k in app.ipv, f"缺 T2I 参数 {k}"
@@ -932,14 +1116,14 @@ if __name__ == "__main__":
         test_model_stats_parsing,
         test_recommend_basic,
         test_recommend_moe_clamps_ncmoe,
-        test_prefill_moe_uses_ngl999_ncmoe,
+        test_prefill_moe_uses_ngl999,
         test_prefill_dense_reject_gpu_ram_budget,
         test_prefill_batch_ubatch_prefill_optimized,
         test_build_cmd_default_skip,
         test_build_cmd_auto_emits,
         test_build_cmd_specific_values,
         test_build_cmd_moe_params_only_for_moe,
-        test_build_cmd_tosh_skips_moe_cache,
+        test_build_cmd_tosh_dynamic_moe_gate,
         test_build_cmd_clear_mode_override,
         test_build_cmd_clear_mode_clear,
         test_build_cmd_new_params_boundary,
@@ -947,6 +1131,11 @@ if __name__ == "__main__":
         test_build_cmd_spec_draft_model_guard,
         test_mtp_cands_autodetect,
         test_scan_models_skips_mtp,
+        test_new_quant_tables,
+        test_scan_models_full_mtp_main_model,
+        test_spawn_env_fa_amd,
+        test_green_chain_headless,
+        test_cache_reuse_default_256,
         test_upgrade_pick_asset,
         test_upgrade_rotate,
         test_upgrade_current_num,
