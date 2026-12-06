@@ -197,6 +197,7 @@ class ModelHeader:
     tensor_bytes: int = 0
     expert_tensor_count: int = 0
     expert_bytes: int = 0
+    ple_bytes: int = 0    # PLE n-gram 表（per_layer_token_embd，qwen4exp eng）
     other_bytes: int = 0
     kv_bytes_per_token_f16: int = 0
     kv_layers: int = 0
@@ -464,6 +465,9 @@ def _consume_tensor_entry(h, buf, off, key):
     if ('_exps' in key or '.exps.' in key):
         h.expert_bytes += b
         h.expert_tensor_count += 1
+    elif 'token_embd' in key:
+        # PLE n-gram 表（qwen4exp：per_layer_token_embd.weight，可 lazy 留 NVMe）
+        h.ple_bytes += b
     else:
         h.other_bytes += b
     h.tensor_bytes += b

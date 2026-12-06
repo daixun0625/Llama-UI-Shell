@@ -20,9 +20,98 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE)
 import gguf_fast, recommend  # noqa: E402
 
+
+# 通用右键菜单：给所有 Text/Entry/Combobox/OptionMenu/Spinbox 绑定 <Button-2>/<Control-Button-1> 弹出 复制/粘贴/剪切/全选
+def _bind_context_menu(widget: tk.Widget):
+    """为 Text/Entry/ttk.Entry/ttk.Combobox/ttk.OptionMenu/ttk.Spinbox 绑定 macOS 右键粘贴菜单（Control-左键 / 右键）。"""
+    if not isinstance(widget, (tk.Text, tk.Entry, ttk.Entry, ttk.Combobox, ttk.OptionMenu, ttk.Spinbox)):
+        return
+    menu = tk.Menu(widget, tearoff=0)
+    def _copy():
+        try:
+            widget.event_generate("<<Copy>>")
+        except tk.TclError:
+            pass
+    def _paste():
+        try:
+            widget.event_generate("<<Paste>>")
+        except tk.TclError:
+            pass
+    def _cut():
+        try:
+            widget.event_generate("<<Cut>>")
+        except tk.TclError:
+            pass
+    def _select_all():
+        try:
+            if isinstance(widget, tk.Text):
+                widget.tag_add("sel", "1.0", "end")
+            else:
+                widget.select_range(0, "end")
+                widget.icursor("end")
+        except tk.TclError:
+            pass
+    menu.add_command(label="复制", command=_copy, accelerator="⌘C")
+    menu.add_command(label="粘贴", command=_paste, accelerator="⌘V")
+    menu.add_command(label="剪切", command=_cut, accelerator="⌘X")
+    menu.add_separator()
+    menu.add_command(label="全选", command=_select_all, accelerator="⌘A")
+
+    def _popup(event):
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    # macOS: Control-左键 = 右键菜单；Windows/Linux: 右键
+    widget.bind("<Button-2>", _popup)          # 中键/右键（部分系统）
+    widget.bind("<Control-Button-1>", _popup)  # Control+左键 = macOS 右键菜单
+    widget.bind("<Button-3>", _popup)          # 标准右键
+
+
+class InfoBox:
+    """规划器提示框（右下角）：tk.Text + 原生滚动条，替代旧 Label(height=6) 超 6 行截断的显示（12-03 主人定规：
+    提示文本显示不全 → 加滚动条；滚动条样式与日志/命令框一致：ttk.Scrollbar 原生灰轨道）。
+    对外仍暴露 Label 风格的 .config(text=..., fg=...) / .pack(**kw) / .winfo_reqheight() 接口，调用点零改动。
+    只读（state=disabled）；文本替换后自动回卷到顶部。"""
+
+    def __init__(self, parent, height: int = 6):
+        self._frame = ttk.Frame(parent)
+        self._text = tk.Text(self._frame, height=height, wrap="word",
+                             font=("Menlo", 10), highlightthickness=0,
+                             relief="flat", bd=0, state="disabled", cursor="arrow",
+                             foreground="#c77700")   # 默认琥珀色（与旧 Label fg 一致）；调用点可再 config(fg=...) 覆盖
+        _bind_context_menu(self._text)
+        self._sb = ttk.Scrollbar(self._frame, orient="vertical", command=self._text.yview)
+        self._text.configure(yscrollcommand=self._sb.set)
+        self._text.pack(side="left", fill="both", expand=True)
+        self._sb.pack(side="right", fill="y")
+
+    def config(self, **kw):
+        """只支持 text/fg（全部调用点均为此形态）；text 替换后回卷顶部。"""
+        if "text" in kw:
+            self._text.config(state="normal")
+            self._text.delete("1.0", "end")
+            if kw["text"]:
+                self._text.insert("1.0", kw["text"])
+            self._text.config(state="disabled")
+            self._text.see("1.0")
+        if "fg" in kw:
+            self._text.config(foreground=kw["fg"])
+
+    def pack(self, **kw):
+        self._frame.pack(**kw)
+
+    def winfo_reqheight(self):
+        return self._frame.winfo_reqheight()
+
+
 MODELS_DIR_DEFAULT = "/Volumes/CT/models"
 TOSH_BIN_DEFAULT = "/Applications/ToshLLM.app/Contents/Resources/bin/llama-server"
 IK_BIN_DEFAULT = "/Volumes/CT/ik/bin/llama-server"   # 第三引擎 ik_llama.cpp（纯 CPU AVX2）
+# 第四引擎 tosh4：独立 tosh Metal 引擎（b1b770d + Qwen4 forward-port + DMoE），可自主更新/重定基座，
+# 支持 qwen4exp（Qwen4-35B-A3B）。默认 = 本机构建产物路径（tosh app 0.88.2 不支持 Qwen4，故另起炉灶）。
+TOSH4_BIN_DEFAULT = os.path.expanduser("~/qwen4-tosh/toshllm/vendor/llama.cpp/build-static/bin/llama-server")
 # 系统默认 vanilla llama-server 探测链：
 # ① 系统 PATH（which llama-server，conda/brew/源码安装都受益）
 # ② 本地兜底 bin/llama-b*/llama-server 中编号最高者（PATH 里没有才用；
@@ -62,11 +151,18 @@ MODELS_DIR = _cfg.get("models_dir", MODELS_DIR_DEFAULT)
 VANILLA_ABS = _cfg.get("vanilla_bin", os.path.abspath(VANILLA_BIN_DEFAULT))
 TOSH_ABS = _cfg.get("tosh_bin", TOSH_BIN_DEFAULT)
 IK_ABS = _cfg.get("ik_bin", IK_BIN_DEFAULT)   # 第三引擎 ik_llama.cpp（纯 CPU AVX2）
+TOSH4_ABS = _cfg.get("tosh4_bin", TOSH4_BIN_DEFAULT)   # 第四引擎 tosh4（独立 tosh Metal，支持 Qwen4）
 STATE_FILE = os.path.join(BASE, "gui_state.json")   # 按模型持久化参数面板/覆盖/引擎
 PRESET_FILE = os.path.join(BASE, "gui_presets.json")  # 命名预设（可跨模型复用）
 
 # 允许推荐计划写入"下拉表之外的具体数字"的项 → 用 Combobox（可下拉 + 手动输入）
 FREE_EDIT_KEYS = {"ngl", "threads", "spec_draft_model", "spec_draft_n_max", "spec_type", "mmproj", "mmproj_device", "lora"}
+
+# ③区 采样/思考 参数（12-03 主人定规：选模型时规划器只自动填 ①② 加载区，③区不动——
+# 保留用户值 / spec 默认，不被 prefill 复位或覆盖）。
+ZONE3_KEYS = {"temp", "top_k", "top_p", "min_p", "repeat_penalty", "presence_penalty",
+              "frequency_penalty", "seed", "repeat_last_n", "reasoning",
+              "reasoning_effort", "jinja"}
 
 def _is_full_mtp_model(h) -> bool:
     """文件名带 mtp 的 gguf 是否其实是完整主模型（带内嵌 MTP 头，如 Bonsai-*-mtp），
@@ -137,6 +233,8 @@ LORA_CANDS, LORA_DISPLAY, LORA_MAP = _build_lora_cands(MODELS_DIR)
 def binary_for(engine: str) -> str:
     if engine == "ik":
         return IK_ABS
+    if engine == "tosh4":
+        return TOSH4_ABS
     return TOSH_ABS if engine == "tosh" else VANILLA_ABS
 
 
@@ -605,6 +703,9 @@ class App:
         self.hw = recommend.detect_hardware()
         self.st_cache = {}      # path -> st
         self.selected = None    # 当前 st
+        # 12-05 主人报「自动填写的建议行删不掉」：用户删除/编辑过覆盖框（置 dismissed）后，
+        # 该模型的建议行本会话不再重注入；切模型/重选按存档 flag 重新计算
+        self._sug_dismissed_key = None
         self._restoring = False # 恢复模型参数期间抑制保存
         self._mem_total = None  # sysctl hw.memsize 缓存（硬件负载面板用）
         self.models_dir = MODELS_DIR  # 当前模型库路径（可配置）
@@ -719,7 +820,9 @@ class App:
         self._track_row(engbar, fill="x", padx=8, pady=(0, 2))
         ttk.Label(engbar, text="vanilla:", width=8, anchor="w").pack(side="left")
         self.vanilla_var = tk.StringVar(value=VANILLA_ABS)
-        ttk.Entry(engbar, textvariable=self.vanilla_var).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        vanilla_entry = ttk.Entry(engbar, textvariable=self.vanilla_var)
+        vanilla_entry.pack(side="left", fill="x", expand=True, padx=(0, 2))
+        _bind_context_menu(vanilla_entry)
         ttk.Button(engbar, text="…", width=3,
                    command=lambda: self._browse_engine("vanilla")).pack(side="left", padx=(0, 6))
         # llama.cpp 联网升级按钮：上移到 vanilla 行尾（原 upgbar 整行删除）
@@ -728,14 +831,26 @@ class App:
         self.upg_btn.pack(side="left", padx=(0, 6))
         ttk.Label(engbar, text="tosh:", width=6, anchor="w").pack(side="left")
         self.tosh_var = tk.StringVar(value=TOSH_ABS)
-        ttk.Entry(engbar, textvariable=self.tosh_var).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        tosh_entry = ttk.Entry(engbar, textvariable=self.tosh_var)
+        tosh_entry.pack(side="left", fill="x", expand=True, padx=(0, 2))
+        _bind_context_menu(tosh_entry)
         ttk.Button(engbar, text="…", width=3,
                    command=lambda: self._browse_engine("tosh")).pack(side="left", padx=(0, 6))
         ttk.Label(engbar, text="ik:", width=5, anchor="w").pack(side="left")
         self.ik_var = tk.StringVar(value=IK_ABS)
-        ttk.Entry(engbar, textvariable=self.ik_var).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        ik_entry = ttk.Entry(engbar, textvariable=self.ik_var)
+        ik_entry.pack(side="left", fill="x", expand=True, padx=(0, 2))
+        _bind_context_menu(ik_entry)
         ttk.Button(engbar, text="…", width=3,
                    command=lambda: self._browse_engine("ik")).pack(side="left", padx=(0, 6))
+        # 第四引擎 tosh4（独立 tosh Metal，支持 Qwen4）
+        ttk.Label(engbar, text="tosh4:", width=6, anchor="w").pack(side="left")
+        self.tosh4_var = tk.StringVar(value=TOSH4_ABS)
+        tosh4_entry = ttk.Entry(engbar, textvariable=self.tosh4_var)
+        tosh4_entry.pack(side="left", fill="x", expand=True, padx=(0, 2))
+        _bind_context_menu(tosh4_entry)
+        ttk.Button(engbar, text="…", width=3,
+                   command=lambda: self._browse_engine("tosh4")).pack(side="left", padx=(0, 6))
         ttk.Button(engbar, text="应用", width=5,
                    command=self._apply_engbar).pack(side="left")
 
@@ -747,6 +862,7 @@ class App:
         self.dir_var = tk.StringVar(value=self.models_dir)
         dir_entry = ttk.Entry(dirbar, textvariable=self.dir_var)
         dir_entry.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        _bind_context_menu(dir_entry)
         ttk.Button(dirbar, text="浏览…", width=8,
                    command=self._browse_models_dir).pack(side="left")
 
@@ -796,6 +912,7 @@ class App:
         log_body.pack(fill="both", expand=True, padx=4, pady=4)
         self.log = tk.Text(log_body, height=32, state="disabled",
                            font=("Menlo", 11), bg="#0e1116", fg="#d7e0ec")
+        _bind_context_menu(self.log)
         log_sb = ttk.Scrollbar(log_body, orient="vertical", command=self.log.yview)
         self.log.configure(yscrollcommand=log_sb.set)
         self.log.pack(side="left", fill="both", expand=True)
@@ -813,21 +930,24 @@ class App:
         ttk.Label(f_eng, text="引擎").pack(side="left", padx=(0, 4))
         self.engine_var = tk.StringVar(value="ik")   # 初始默认 = ik（第三引擎，纯 CPU 本机最快）
         self.engine_var.trace_add("write", lambda *_: self._save_state_entry())
-        for v in ("ik", "vanilla", "tosh"):
+        for v in ("ik", "vanilla", "tosh", "tosh4"):
             ttk.Radiobutton(f_eng, text=v, variable=self.engine_var,
-                            value=v, command=self._refresh_recommend).pack(side="left", padx=2)
+                            value=v, command=self._on_engine_pick).pack(side="left", padx=2)
         self.dm_var = tk.BooleanVar(value=False)
         self.dm_var.trace_add("write", lambda *_: self._save_state_entry())
         ttk.Checkbutton(f_eng, text="--dynamic-moe", variable=self.dm_var,
                         command=self._refresh_recommend).pack(side="left", padx=(10, 0))
         ttk.Label(f_eng, text="端口").pack(side="left", padx=(12, 2))
         self.port_var = tk.StringVar(value="8080")
-        ttk.Spinbox(f_eng, from_=1000, to=65535, textvariable=self.port_var,
-                   width=7).pack(side="left")
+        port_spin = ttk.Spinbox(f_eng, from_=1000, to=65535, textvariable=self.port_var, width=7)
+        port_spin.pack(side="left")
+        _bind_context_menu(port_spin)
         ttk.Label(f_eng, text="Host").pack(side="left", padx=(12, 2))
         self.host_var = tk.StringVar(value="127.0.0.1")
-        ttk.Combobox(f_eng, textvariable=self.host_var,
-                     values=["127.0.0.1", "0.0.0.0"], width=10, state="readonly").pack(side="left")
+        host_combo = ttk.Combobox(f_eng, textvariable=self.host_var,
+                     values=["127.0.0.1", "0.0.0.0"], width=10, state="readonly")
+        host_combo.pack(side="left")
+        _bind_context_menu(host_combo)
         # 工作模式：覆盖/清空（Windows spec 两种模式）
         ttk.Label(f_eng, text="模式").pack(side="left", padx=(12, 2))
         self.clear_mode_var = tk.StringVar(value="override")
@@ -883,7 +1003,7 @@ class App:
                 ("cache_type_v", "V量化 -ctv",
                  ["default", "f16", "q8_0", "q5_1", "q5_0", "q4_0", "iq4_nl"], "q8_0"),
                 ("spec_type", "MTP/投机解码 -st",
-                 ["default", "off", "mtp", "ngram-simple", "ngram-cache"], "off"),
+                 ["auto", "off", "mtp", "draft-mtp", "ngram-simple", "ngram-cache"], "auto"),
                 ("spec_draft_model", "MTP draft -md",
                  ["default", "off"] + MTP_DISPLAY[1:], "default"),
                 ("spec_draft_n_max", "MTP n-max",
@@ -940,11 +1060,13 @@ class App:
                 if key in FREE_EDIT_KEYS:
                     cb = ttk.Combobox(col, textvariable=var, values=choices, width=12)
                     cb.grid(row=i, column=1, sticky="e", padx=2)
+                    _bind_context_menu(cb)
                     self.widgets[key] = cb
                 else:
                     # ttk.OptionMenu 吞首项：必须垫首 "default"
                     om = ttk.OptionMenu(col, var, "default", *choices)
                     om.grid(row=i, column=1, sticky="e", padx=2)
+                    _bind_context_menu(om)
                     self.widgets[key] = om
                 var.set(default)
             col._param_row_count = len(items)
@@ -961,6 +1083,7 @@ class App:
         self.preset_var = tk.StringVar()
         self.preset_combo = ttk.Combobox(f_ps, textvariable=self.preset_var,
                                          width=18, state="readonly")
+        _bind_context_menu(self.preset_combo)
         self.preset_combo.pack(side="left", padx=2)
         ttk.Button(f_ps, text="加载", width=4, command=self._preset_load).pack(side="left")
         ttk.Button(f_ps, text="另存为…", width=7, command=self._preset_save_as).pack(side="left", padx=2)
@@ -978,6 +1101,7 @@ class App:
         self.f_ovr = f_ovr
         self._track_row(f_ovr, fill="x", pady=2)
         self.ovr = tk.Text(f_ovr, height=2, wrap="word", font=("Menlo", 11))
+        _bind_context_menu(self.ovr)
         self.ovr.pack(fill="x", padx=4, pady=2)
         self.ovr.bind("<KeyRelease>", self._on_ovr_edit)
         self.ovr_hint = ttk.Label(f_ovr, anchor="w", foreground="#666")
@@ -1083,13 +1207,13 @@ class App:
         cmd_body = ttk.Frame(cmdbox)
         cmd_body.pack(fill="x", padx=4, pady=4)
         self.cmd = tk.Text(cmd_body, height=7, wrap="word", font=("Menlo", 11))
+        _bind_context_menu(self.cmd)
         cmd_sb = ttk.Scrollbar(cmd_body, orient="vertical", command=self.cmd.yview)
         self.cmd.configure(yscrollcommand=cmd_sb.set)
         self.cmd.pack(side="left", fill="both", expand=True)
         cmd_sb.pack(side="right", fill="y")
-        self.info = tk.Label(
-            cmdbox, anchor="w", justify="left", fg="#c77700",
-            font=("Menlo", 10), wraplength=560, height=6)
+        # 规划器提示框：Text+滚动条（12-03 起替代 6 行截断 Label；.config(text/fg) 接口不变，调用点零改）
+        self.info = InfoBox(cmdbox, height=6)
         self.info.pack(fill="x", padx=4, pady=(0, 4))
         self.info.config(text="（选择左侧模型以查看推荐参数）")
         # 文生图（图片页）控件：初建后隐藏，切「图片」页时显示
@@ -1129,11 +1253,15 @@ class App:
         cfg0 = _load_config()
         self.img_engine_var = tk.StringVar(value=cfg0.get("image_bin") or IMG_ENGINE_DEFAULT)
         ttk.Label(img_engbar, text="图引擎(sd-cli):", width=14, anchor="w").pack(side="left")
-        ttk.Entry(img_engbar, textvariable=self.img_engine_var).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        img_engine_entry = ttk.Entry(img_engbar, textvariable=self.img_engine_var)
+        img_engine_entry.pack(side="left", fill="x", expand=True, padx=(0, 2))
+        _bind_context_menu(img_engine_entry)
         ttk.Button(img_engbar, text="…", width=3, command=self._browse_img_engine).pack(side="left", padx=(0, 6))
         self.img_reserve_var = tk.StringVar(value=cfg0.get("reserve_bin") or IMG_RESERVE_DEFAULT)
         ttk.Label(img_engbar, text="预留:", width=6, anchor="w").pack(side="left")
-        ttk.Entry(img_engbar, textvariable=self.img_reserve_var).pack(side="left", fill="x")
+        img_reserve_entry = ttk.Entry(img_engbar, textvariable=self.img_reserve_var)
+        img_reserve_entry.pack(side="left", fill="x")
+        _bind_context_menu(img_reserve_entry)
         ttk.Button(img_engbar, text="应用", width=5, command=self._apply_img_engbar).pack(side="left", padx=(4, 0))
 
         # 图片页 ① 引擎行（文生图引擎 / 预留第二引擎；无端口/Host/模式）
@@ -1168,9 +1296,10 @@ class App:
             var = tk.StringVar(value="")
             self.ipv[key] = var
             var.trace_add("write", lambda *_: self._refresh_recommend())
-            ttk.Label(colA, text=flag).grid(row=i, column=0, sticky="w", padx=(4, 2), pady=1)   # flag 靠左
-            cb = ttk.Combobox(colA, textvariable=var, width=12)   # 自然宽小 → ①② grid 真等宽；sticky=we 撑满 50% 列
-            cb.grid(row=i, column=1, sticky="we", padx=2)          # 撑满中间列
+            ttk.Label(colA, text=flag).grid(row=i, column=0, sticky="w", padx=(4, 2), pady=1)
+            cb = ttk.Combobox(colA, textvariable=var, width=12)
+            cb.grid(row=i, column=1, sticky="we", padx=2)
+            _bind_context_menu(cb)
             self.iwidgets[key] = cb
             ttk.Button(colA, text="…", width=3,                          # 只留 3 个点，无「浏览」
                        command=lambda k=key: self._browse_img_param(k)).grid(row=i, column=2, sticky="e", padx=(2, 4))
@@ -1188,7 +1317,8 @@ class App:
             var.trace_add("write", lambda *_: self._refresh_recommend())
             ttk.Label(colB, text=label).grid(row=i, column=0, sticky="w", padx=(4, 2), pady=1)
             om = ttk.OptionMenu(colB, var, choices[0], *choices)
-            om.grid(row=i, column=1, sticky="e", padx=2)   # 控件右对齐
+            om.grid(row=i, column=1, sticky="e", padx=2)
+            _bind_context_menu(om)
             self.iwidgets[key] = om
         # LoRA 定制（下拉选择 → 已选列表：各自权重滑杆 + 移除；没选中的不出现）
         _r = len(_gen)
@@ -1196,6 +1326,7 @@ class App:
                                                                     sticky="w", padx=(4, 2), pady=(6, 0))
         self.lora_pick_var = tk.StringVar(value="")
         dd = ttk.Combobox(colB, textvariable=self.lora_pick_var, values=[], width=16, state="readonly")
+        _bind_context_menu(dd)
         dd.grid(row=_r + 1, column=0, columnspan=2, sticky="we", padx=2)
         dd.bind("<<ComboboxSelected>>", lambda _e: self._add_lora())
         self.lora_pick_dd = dd
@@ -1220,6 +1351,7 @@ class App:
             wc.pack(side="left", fill="both", expand=True, padx=4, pady=4)
             ttk.Label(wc, text=label).pack(anchor="w")
             tx = tk.Text(wc, height=6, wrap="word", font=("Menlo", 11))
+            _bind_context_menu(tx)
             tx.pack(fill="both", expand=True)
             tx.bind("<KeyRelease>", lambda *_: self._refresh_recommend())
             self.itext[key] = tx
@@ -1235,7 +1367,9 @@ class App:
         ctr = ttk.Frame(img_previewf); ctr.pack(side="top", fill="x", padx=4, pady=(2, 2))
         ttk.Label(ctr, text="输出目录").pack(side="left")
         self.img_out_var = tk.StringVar(value=self.img_out_dir)
-        ttk.Entry(ctr, textvariable=self.img_out_var).pack(side="left", fill="x", expand=True, padx=4)
+        img_out_entry = ttk.Entry(ctr, textvariable=self.img_out_var)
+        img_out_entry.pack(side="left", fill="x", expand=True, padx=4)
+        _bind_context_menu(img_out_entry)
         ttk.Button(ctr, text="浏览…", command=self._browse_img_out).pack(side="left")
         self.img_last_lbl = ttk.Label(ctr, text="最近：（无）", anchor="w", foreground="#888")
         self.img_last_lbl.pack(side="left", padx=(6, 2))
@@ -1775,11 +1909,12 @@ class App:
         v_ok = os.path.exists(VANILLA_ABS)
         t_ok = os.path.exists(TOSH_ABS)
         ik_ok = os.path.exists(IK_ABS)
+        t4_ok = os.path.exists(TOSH4_ABS)
         self.hw_lbl.config(
             text=f"{hw.cpu_brand} · {hw.ram_gb:.0f} GiB · "
                  f"{hw.physical_cores}C/{hw.logical_cores}T · "
                  f"Metal 计算={'是' if hw.metal_compute else '否（显存仅显示）'}   |   "
-                 f"引擎 vanilla={'✓' if v_ok else '✗缺失'}  tosh={'✓' if t_ok else '✗缺失'}  ik={'✓' if ik_ok else '✗缺失'}")
+                 f"引擎 vanilla={'✓' if v_ok else '✗'} tosh={'✓' if t_ok else '✗'} ik={'✓' if ik_ok else '✗'} tosh4={'✓' if t4_ok else '✗'}")
 
     def _set_run_ui(self, running: bool):
         """统一重绘四个按钮：运行中→运行钮绿底“● 正在运行”、停止钮红底；
@@ -1934,21 +2069,29 @@ class App:
             self.ik_var.set(i_cfg)
         else:
             self.ik_var.set(IK_BIN_DEFAULT + "  (默认路径: 配置为空)")
-        global VANILLA_ABS, TOSH_ABS, IK_ABS
+        t4_cfg = cfg.get("tosh4_bin", "").strip()
+        if t4_cfg:
+            self.tosh4_var.set(t4_cfg)
+        else:
+            self.tosh4_var.set(TOSH4_BIN_DEFAULT + "  (默认路径: 配置为空)")
+        global VANILLA_ABS, TOSH_ABS, IK_ABS, TOSH4_ABS
         VANILLA_ABS = v_cfg or os.path.abspath(shutil.which("llama-server") or VANILLA_BIN_FALLBACK)
         TOSH_ABS = t_cfg or TOSH_BIN_DEFAULT
         IK_ABS = i_cfg or IK_BIN_DEFAULT
-        # 同步 recommend 模块里 import 时冻结的 VANILLA_BIN/TOSH_BIN/IK_BIN（binary_for 读模块全局）
+        TOSH4_ABS = t4_cfg or TOSH4_BIN_DEFAULT
+        # 同步 recommend 模块里 import 时冻结的 VANILLA_BIN/TOSH_BIN/IK_BIN/TOSH4_BIN（binary_for 读模块全局）
         # → App 内升级/改引擎路径后，不必重启 app，pick_engine 即用新路径
         import recommend as _rec
         _rec.VANILLA_BIN = VANILLA_ABS
         _rec.TOSH_BIN = TOSH_ABS
         _rec.IK_BIN = IK_ABS
+        _rec.TOSH4_BIN = TOSH4_ABS
 
     def _browse_engine(self, which: str):
         import tkinter.filedialog as fd
-        global VANILLA_ABS, TOSH_ABS, IK_ABS
-        _v = {"vanilla": self.vanilla_var, "tosh": self.tosh_var, "ik": self.ik_var}.get(which)
+        global VANILLA_ABS, TOSH_ABS, IK_ABS, TOSH4_ABS
+        _v = {"vanilla": self.vanilla_var, "tosh": self.tosh_var, "ik": self.ik_var,
+              "tosh4": self.tosh4_var}.get(which)
         if _v is None:
             return
         p = fd.askopenfilename(initialfile=_v.get(), title=f"选择 {which} 引擎可执行文件")
@@ -1962,6 +2105,8 @@ class App:
             VANILLA_ABS = p
         elif which == "tosh":
             TOSH_ABS = p
+        elif which == "tosh4":
+            TOSH4_ABS = p
         else:
             IK_ABS = p
         self._refresh_hw_bar()
@@ -1971,7 +2116,7 @@ class App:
     def _apply_engbar(self):
         """engbar「应用」按钮：把三个输入框（vanilla/tosh/ik）的文本写进配置并立即生效。
         留空 = 恢复自动探测/默认。输入带「(自动探测)」后缀的自动回显文本时自动剥离。"""
-        global VANILLA_ABS, TOSH_ABS, IK_ABS
+        global VANILLA_ABS, TOSH_ABS, IK_ABS, TOSH4_ABS
         import shutil
         cfg = _load_config()
         # vanilla：留空 = 自动探测（which llama-server → 本地 bin 兜底）
@@ -2002,9 +2147,18 @@ class App:
             cfg["ik_bin"] = i_in; IK_ABS = i_in
         else:
             cfg.pop("ik_bin", None); IK_ABS = IK_BIN_DEFAULT
+        # tosh4：留空 = 默认独立 tosh 引擎路径（~/qwen4-tosh/.../build-static）
+        t4_in = re.sub(r"\s*\(默认路径: 配置为空\)$", "", self.tosh4_var.get().strip()).strip()
+        if t4_in:
+            t4_in = os.path.abspath(t4_in)
+            if not os.path.exists(t4_in):
+                self._log(f"[警告] tosh4 引擎路径不存在: {t4_in}")
+            cfg["tosh4_bin"] = t4_in; TOSH4_ABS = t4_in
+        else:
+            cfg.pop("tosh4_bin", None); TOSH4_ABS = TOSH4_BIN_DEFAULT
         _save_config(cfg)
         self._refresh_hw_bar()
-        self._log("引擎路径已应用" + ("（空 = 自动探测/默认）" if not (v_in or t_in or i_in) else ""))
+        self._log("引擎路径已应用" + ("（空 = 自动探测/默认）" if not (v_in or t_in or i_in or t4_in) else ""))
 
     # ---------------- llama.cpp 联网升级（11-19） ----------------
     def _on_upgrade_click(self):
@@ -2178,14 +2332,58 @@ class App:
             return
         self.selected = st
         key = st.get("path")
-        saved = (self._load_state().get(key) or {}).get("params") or {}
+        entry = self._load_state().get(key) or {}
+        saved = entry.get("params") or {}
+        # 12-05：该模型的建议行是否已被用户删除过（存档）→ 本会话不重注入
+        self._sug_dismissed_key = key if entry.get("sug_dismissed") else None
         if saved:
             # 该模型有用户上次保存的面板值 → 恢复
             self._restore_model_state()
         else:
             # 无历史 → 推荐引擎按本模型算出“尽量装显存/最大 ctx”的预填值写入面板
+            # 12-05 主人新定规：是否启用投机解码由用户定 —— 默认 off（不自动启用、不自动
+            # 显示 draft-mtp）；MTP 建议行由 _refresh_recommend 自动填进自定义覆盖框作 # 建议，
+            # 用户去 # 才应用
+            if "spec_type" in self.pv:
+                self.pv["spec_type"].set("off")
             self._apply_prefill()
+        self._resolve_spec_display()
+        self._log(f"── 模型: {st.get('name', '?')} ──")
         self._refresh_recommend()
+
+    def _resolve_spec_display(self):
+        """12-05 主人定规（修订）：qwen4exp 特殊架构 MTP 自动开（n-max 1）—— 信号值
+        auto/default/不配置/空 对 qwen4exp（且有 MTP 头/同目录 sibling）显示 draft-mtp
+        （架构自动生效，命令带 MTP 旗标，显示与命令一致）；用户可显式选 off 一键关。
+        其余 arch 保持 12-05 显示 off（是否启用由用户定，建议行在覆盖框、去 # 启用）。
+        用户显式选的值（off/mtp/draft-mtp/ngram-*）一律不动（用户优先）。"""
+        w = self.pv.get("spec_type")
+        st = self.selected
+        if not w or not st:
+            return
+        cur = str(w.get()).strip()
+        if cur in ("auto", "default", "", "不配置"):
+            if st.get("arch") == "qwen4exp" and (st.get("mtp_layers")
+                                                 or recommend.suggest_mtp_draft(st)):
+                w.set("draft-mtp")   # q4 架构 MTP 自动开：显示与实际命令一致
+            else:
+                w.set("off")
+
+    def _update_log_model_name(self):
+        """日志栏 LabelFrame 标题显示正在运行的模型名（从 -m 参数提取），
+        随进程启/停切换，不随鼠标选中变化。"""
+        if not hasattr(self, "logf"):
+            return
+        running_model = ""
+        cmd = getattr(self, "_last_cmd", "") or ""
+        # 从命令行提取 -m <path> 的模型名
+        m = re.search(r"-m\s+(\S+\.gguf)", cmd)
+        if m:
+            running_model = os.path.basename(m.group(1)).removesuffix(".gguf")
+        if running_model:
+            self.logf.config(text=f" 日志 · {running_model} ")
+        else:
+            self.logf.config(text=" 日志 ")
 
     def _fill_tree(self, models):
         if self.page != "text":
@@ -2274,12 +2472,18 @@ class App:
         p["dynamic_moe"] = "on" if self.dm_var.get() else "off"
         # 11-29 主人定规：生成指令默认写入 --cache-reuse 256（server 侧 KV 缓存复用，
         # 多轮/长共享前缀对话提速）。面板无控件（保持 11-19 面板清规）；用户可用
-        # 自定义参数框 --cache-reuse N 覆盖（同名族去重，用户值胜出）；clear 模式
-        # （无任何自动参数）与 ik 引擎（不支持该旗标，build_command 自动剥）不受影响。
-        p["cache_reuse"] = "256"
+        # 自定义参数框 --cache-reuse N 覆盖（同名族去重，用户值胜出）。
+        # 12-03 主人定规「ik 清默认」：ik 纯 CPU fork 不支持 --cache-reuse → ik 引擎默认不注入；
+        # 用户若手填仍原样下发（build_command 不删数据，GUI ⚠ 告警 ik 无此旗标）。
+        if self.engine_var.get() != "ik":
+            p["cache_reuse"] = "256"
         return p
 
     def _on_ovr_edit(self, _e=None):
+        # 12-05：用户动手编辑/删除了覆盖框 → 该模型建议行视为已处理（dismissed），
+        # 之后即使框变空、面板再刷新也不重注入（根治「自动填写的内容删不掉」）
+        if self.selected:
+            self._sug_dismissed_key = self.selected.get("path")
         self._refresh_recommend()
         self._save_state_entry()
 
@@ -2302,12 +2506,23 @@ class App:
         # 保存时 mmproj / spec_draft_model 存显示名（用于 Combobox 回显），其余存实际值
         params_to_save = {k: v.get() for k, v in self.pv.items()}
         data = self._load_state()
+        _prev = data.get(key) or {}
+        _arch = (getattr(self, "selected", None) or {}).get("arch")
         data[key] = {"params": params_to_save,
                      "override": self.ovr.get("1.0", "end").strip(),
                      "engine": self.engine_var.get(),
+                     # 12-05：用户删/改过覆盖框（含删掉自动建议行）→ 重启后该模型不再重注入建议
+                     "sug_dismissed": self._sug_dismissed_key == key,
+                     # 12-03 修复：dynamic_moe 必须随状态持久化（恢复端 2380 行按 "on"/"off" 读）。
+                     # 此前不写此键 → 重启后 35B 类大 MoE 恢复成裸 -ngl99+dynamic-moe off → 整机 OOM 崩溃。
+                     "dynamic_moe": "on" if self.dm_var.get() else "off",
                      "port": self.port_var.get(),
                      "host": self.host_var.get(),
-                     "clear_mode": self.clear_mode_var.get() if hasattr(self, "clear_mode_var") else "override"}
+                     "clear_mode": self.clear_mode_var.get() if hasattr(self, "clear_mode_var") else "override",
+                     "arch": _arch}
+        # 12-05 主人定规（修订）：q4 MTP 自动开迁移标记须跨存档保留，防止后续显式 off 被反复重迁
+        if _prev.get("_q4spec_mig"):
+            data[key]["_q4spec_mig"] = True
         try:
             tmp = STATE_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -2328,6 +2543,29 @@ class App:
             saved = dict(saved)
             saved.setdefault("cache_type_k", saved["cache_type"])
             saved.setdefault("cache_type_v", saved["cache_type"])
+        # 12-05 主人定规（修订）：qwen4exp 特殊架构 MTP 自动开（n-max 1）默认生效 ——
+        # q4 模型的遗留 off/default/空 spec_type 一次性迁到 auto（架构自动开默认）。
+        # _q4spec_mig 标记保证只迁一次；用户此后显式选 off 则原样保留（一键关成立）。
+        # 非 q4 保持 12-05 off 默认不动。
+        _arch = (getattr(self, "selected", None) or {}).get("arch")
+        if _arch == "qwen4exp" and not entry.get("_q4spec_mig") \
+                and saved.get("spec_type") in ("off", "default", ""):
+            saved = dict(saved)
+            saved["spec_type"] = "auto"
+            entry["_q4spec_mig"] = True
+            try:
+                _d = self._load_state()
+                _d[key] = {**(_d.get(key) or {}), "_q4spec_mig": True}
+                _tmp = STATE_FILE + ".tmp"
+                with open(_tmp, "w", encoding="utf-8") as f:
+                    json.dump(_d, f, ensure_ascii=False, indent=1)
+                os.replace(_tmp, STATE_FILE)
+            except Exception:
+                pass   # 持久化标记失败不阻塞（重开重迁是幂等的）
+        elif _arch != "qwen4exp" and saved.get("spec_type") in ("default", "off", ""):
+            # 非 q4：保持 12-05 —— off 默认，遗留 default/空一律归 off（off 即默认，用户定）
+            saved = dict(saved)
+            saved["spec_type"] = "off"
         self._restoring = True
         try:
             for k, v in saved.items():
@@ -2359,10 +2597,10 @@ class App:
             self.ovr.delete("1.0", "end")
             self.ovr.insert("1.0", entry.get("override") or "")
             eng = entry.get("engine")
-            if eng in ("ik", "vanilla", "tosh", "auto"):
+            if eng in ("ik", "vanilla", "tosh", "tosh4", "auto"):
                 self.engine_var.set(eng)
-            if "dynamic_moe" in saved:
-                self.dm_var.set(saved["dynamic_moe"] == "on")
+            if "dynamic_moe" in entry:
+                self.dm_var.set(entry["dynamic_moe"] == "on")
             # 端口/Host/覆盖模式 持久化恢复
             if "port" in entry:
                 self.port_var.set(entry["port"])
@@ -2374,20 +2612,23 @@ class App:
             self._restoring = False
 
     def _apply_prefill(self):
-        """无持久记录时：面板先回到全局默认，再叠加推荐引擎按本模型算出的
-        “尽量装显存/最大 ctx”预填值（ngl/ctx/cache_type/fa 等，均可编辑）。
+        """无持久记录时：规划器自动填 ①② 加载参数（ngl/threads/ctx/batch/cache 等），
+        ③区 采样/思考（ZONE3_KEYS）不动——保留用户值 / spec 默认（12-03 主人定规「3区不动」）。
         预填是确定性的，不写回 STATE_FILE（只有用户改动才持久化）。"""
         st = self.selected
         if not st:
             return
         try:
-            pre = recommend.prefill(st, self.hw)
+            _eng, _bin, _notes = self._resolve_engine()
+            pre = recommend.prefill(st, self.hw, binary=_bin)
         except Exception:
             return
         self._restoring = True
         try:
-            # 1) 全部面板项先复位到全局默认，避免残留上一个模型的旧值
+            # 1) ①② 区复位到全局默认（避免残留上一个模型的旧值）；③区不动
             for k in self.pv:
+                if k in ZONE3_KEYS:          # ③区：规划器不碰，保留用户值/默认
+                    continue
                 d = self.param_defaults.get(k)
                 if d is None:
                     continue
@@ -2395,13 +2636,18 @@ class App:
                     self.pv[k].set(str(d))
                 except tk.TclError:
                     pass
-            # 2) 叠加推荐引擎算出的按硬件最优值
+            # 2) 叠加推荐引擎算出的按硬件最优值（仅 ①②；③区键即使 prefill 带出也不套用，
+            #    如库层 prefill 的 jinja=on——GUI 面板 ③区 保留用户值/spec 默认）
             for k, v in pre.items():
+                if k in ZONE3_KEYS:
+                    continue
                 if k in self.pv:
                     try:
                         self.pv[k].set(str(v))
                     except tk.TclError:
                         pass
+            if pre.get("hint_mtp"):
+                self._log("ℹ " + pre["hint_mtp"])
         finally:
             self._restoring = False
 
@@ -2428,6 +2674,14 @@ class App:
             for v in vals:
                 menu.add_command(label=v, command=lambda v=v: var.set(v))
 
+    def _on_engine_pick(self):
+        """12-07 流程坑修复：切引擎 radio 时若已选中文字模型，按新引擎 binary 重拉 prefill，
+        让 ngl/cache_ram/ctx 等跟随新引擎（两种操作顺序都对——先选模型后切引擎 / 先切引擎后选模型）。
+        ③区（ZONE3_KEYS）不动（_apply_prefill 保证）；image 页不重填。"""
+        if self.page != "image" and self.selected:
+            self._apply_prefill()
+        self._refresh_recommend()
+
     def _refresh_recommend(self):
         if self.page == "image":
             self._refresh_recommend_image()
@@ -2439,13 +2693,22 @@ class App:
             self._cmd_available = False
             self._refresh_btns()
             return
-        # 自动判 MTP 头：无内嵌头(mtp_layers=0)且未配独立 MTP draft 文件时，选 mtp 会无效/崩 → 降级 off
+        # 自动判 MTP 头：用户显式选 mtp/draft-mtp 但模型无内嵌头且未配独立 draft 文件 → 自动配同目录 sibling
+        # （12-05 主人新定规：是否启用由用户定 —— 只有用户显式选了 MTP 才走这里的补填；
+        # "auto"/"off" 不触发，build_command 的 auto 档也绝不再自动启用 MTP）
         if not st.get("mtp_layers") and "spec_type" in self.pv:
-            if str(self.pv["spec_type"].get()).strip() == "mtp":
+            spec_val = str(self.pv["spec_type"].get()).strip()
+            if spec_val in ("mtp", "draft-mtp"):
                 _dm = str(self.pv["spec_draft_model"].get()).strip() if "spec_draft_model" in self.pv else ""
                 if _dm in ("", "default", "off", "auto", "不配置"):
-                    self.pv["spec_type"].set("off")
-                    self._log(f"⚠ {st.get('name','该模型')} 无内嵌 MTP 头且未配独立 MTP 文件（MTP draft -md）→ mtp 已自动关闭")
+                    _sib = recommend.suggest_mtp_draft(st)   # 12-05：同目录独立 MTP draft
+                    if _sib and "spec_draft_model" in self.pv:
+                        self.pv["spec_draft_model"].set(_sib)
+                        self._log(f"ℹ {st.get('name','该模型')} 无内嵌 MTP 头，自动配置同目录独立 MTP draft："
+                                   f"{os.path.basename(_sib)}（--spec-draft-model）")
+                    else:
+                        self.pv["spec_type"].set("off")
+                        self._log(f"⚠ {st.get('name','该模型')} 无内嵌 MTP 头且未配独立 MTP 文件（MTP draft -md）→ {spec_val} 已自动关闭")
                 else:
                     self._log(f"ℹ {st.get('name','该模型')} 无内嵌 MTP 头，改用独立 MTP 文件：{os.path.basename(_dm)}（--spec-draft-model）")
         hw = self.hw
@@ -2467,9 +2730,12 @@ class App:
         # 兼容旧逻辑：cpu_moe=on（专家全上 CPU）时按满层数估算
         if ncmoe is None and str(p.get("cpu_moe", "off")).strip() == "on" and st.get("layers"):
             ncmoe = int(st["layers"])
-        plan = recommend.recommend(st, hw, ctx=ctx, kv_type=kv, ncmoe=ncmoe)
-
+        # 引擎感知规划（12-05）：纯 CPU 引擎（vanilla 预编译/ik）按无 GPU 口径出 plan
         engine, binary, eng_notes = self._resolve_engine()
+        plan = recommend.recommend(st, hw, ctx=ctx, kv_type=kv, ncmoe=ncmoe,
+                                   binary=binary)
+        self._last_plan = plan
+
         eng_lines = list(eng_notes) if isinstance(eng_notes, (list, tuple)) else eng_notes.splitlines()
         if not binary or not os.path.exists(binary):
             self.info.config(
@@ -2491,19 +2757,26 @@ class App:
                                       port=port, host=host, extra=extra, params=p,
                                       override_args=override,
                                       clear_mode=clear_mode)
-        # 计算被覆盖的冲突族用于提示
-        import shlex
-        user_tokens = shlex.split(override or "")
-        fams = set()
-        for tok in user_tokens:
-            if tok.startswith("-"):
-                fam = recommend._flag_family(tok)
-                if fam:
-                    fams.add(fam)
-        hit_names = sorted("或".join(sorted(f)) for f in fams)
+        # 计算真「覆盖」的冲突族：面板侧命令（同参数、不带用户覆盖）取 flag 族，
+        # 与用户覆盖取交集 = 面板真有同名的「覆盖」；差集 = 面板无同名、纯追加
+        panel_cmd = recommend.build_command(st, hw, plan, binary, port=port, host=host,
+                                            extra=extra, params=p, override_args="",
+                                            clear_mode=clear_mode)
+        overridden, appended_only = recommend.override_conflicts(panel_cmd, override)
 
         cmd_str = " ".join(cmd)
         self._last_cmd = cmd_str
+        # 调试探针：把 GUI 实际生成的命令落盘，供 agent 验证（不依赖肉眼读窗口）
+        try:
+            import os as _os_dbg
+            _dbg_dir = _os_dbg.path.expanduser("~/.llama-shell-debug")
+            _os_dbg.makedirs(_dbg_dir, exist_ok=True)
+            with open(_os_dbg.path.join(_dbg_dir, "last_cmd.txt"), "w", encoding="utf-8") as _df:
+                _df.write(cmd_str + "\n")
+                _df.write(f"# model={self.selected.get('name') if self.selected else '?'}\n")
+                _df.write(f"# spec_type={self.pv.get('spec_type', None) and self.pv['spec_type'].get() or '?'} engine={engine}\n")
+        except Exception:
+            pass
         self.cmd.config(state="normal")
         self.cmd.delete("1.0", "end")
         self.cmd.insert("1.0", cmd_str)
@@ -2512,16 +2785,66 @@ class App:
         _lora_on = str(p.get("lora", "")).strip() not in ("", "off", "auto", "default", "不配置")
         if _lora_on and engine != "vanilla":
             self._log(f"ℹ --lora 仅 vanilla 引擎支持，当前 {engine} 已忽略该 LoRA（切 vanilla 才生效）")
+        # MTP/投机解码决策可视化（12-05 主人新定规：是否启用由用户定；日志显式打当前状态，
+        # 不让旧「✓已启用」残留行造成「显示像启用、命令没旗标」的歧义；模型切换带分隔线）
+        _spec_flags, _i = [], 0
+        while _i < len(cmd):
+            if cmd[_i].startswith("--spec"):
+                _spec_flags.append(cmd[_i])
+                if _i + 1 < len(cmd) and not cmd[_i + 1].startswith("--"):
+                    _i += 1
+                    _spec_flags.append(cmd[_i])
+            _i += 1
+        _st_val = str(p.get("spec_type", "off")).strip()
+        _mtp_capable = (recommend.is_mtp_model(st)
+                        or (st.get("arch") == "qwen4exp" and recommend.suggest_mtp_draft(st)))
+        # key 含模型 path：切模型必重打状态行（旧状态不再与新模型混淆）
+        _mtp_key = f"{st.get('path','')}|{' '.join(_spec_flags) or f'off:{_st_val}'}"
+        if getattr(self, "_last_mtp_key", None) != _mtp_key:
+            self._last_mtp_key = _mtp_key
+            if _spec_flags:
+                self._log(f"✓ 投机解码已启用（命令实含 spec 旗标）：{' '.join(_spec_flags)}")
+                # 95% 告警（ToshLLM forced 规则，12-03 借鉴）：余量不足但开了（面板显式或覆盖应用）
+                _head = recommend.mtp_headroom(st, hw, plan, p, binary)
+                if not _head["ok"] and plan.get("_mtp_force_warned"):
+                    self._log(f"⚠ MTP 强制启用：VRAM 余量 ~{_head['free_gb']}g < 需 ~{_head['need_gb']}g"
+                              f"（{_head['why']}），显存 >95% 占用，有 OOM/掉速风险")
+            elif _mtp_capable:
+                # 引擎感知（12-05）：ik 纯 CPU fork 无 spec 旗标 → 建议行不会写入覆盖框，
+                # 文案不能叫用户「去覆盖框 #」；vanilla/tosh 才引导去 # 或面板
+                _eng_now = str(self.engine_var.get()) if hasattr(self, "engine_var") else "auto"
+                if _eng_now == "ik":
+                    self._log(f"ℹ 投机解码未启用：{st.get('name','模型')} 有 MTP 能力，但当前 ik 引擎无 --spec 旗标（纯 CPU fork）；"
+                              f"要试 MTP 请切 vanilla/tosh 引擎（切后覆盖框会自动出现 MTP 建议行，去 # 即启用）")
+                else:
+                    self._log(f"ℹ 投机解码未启用：{st.get('name','模型')} 有 MTP 能力（内嵌头或同目录 mtp-*.gguf）。"
+                              f"是否启用由你定：面板选 mtp/draft-mtp，或去覆盖框 MTP 建议行的 #")
+            else:
+                self._log(f"ℹ 投机解码未启用：{st.get('name','模型')} 无 MTP 能力（mtp_layers=0、同目录无 mtp-*.gguf）")
 
-        if hit_names:
-            self.ovr_hint.config(
-                text="自定义参数已覆盖面板同名参数：" + "、".join(hit_names),
-                foreground="#c0392b")
+        if overridden:
+            txt = "自定义参数已覆盖面板同名参数：" + "、".join(overridden)
+            if appended_only:
+                txt += "；" + "、".join(appended_only) + " 面板无同名、按原样追加"
+            self.ovr_hint.config(text=txt, foreground="#c0392b")
         elif override:
             self.ovr_hint.config(text="自定义参数与面板无冲突，按原样追加",
                                  foreground="#666")
         else:
             self.ovr_hint.config(text=" ", foreground="#666")
+
+        # 规划器建议值自动填入自定义参数框（12-05 主人新定规：是否应用由用户定）：
+        # MoE 规划值 / MTP 投机解码行 / PLE 三件套（-ot --lazy 等）/ qwen4 独特选项（-np 1 等），
+        # 以 # 注释行写入（# 行在 recommend 解析端统一忽略，不影响命令）。
+        # 仅当框为空且用户未删除过该模型的建议行（12-05 主人报「删不掉」根治）才填写 ——
+        # 永不覆盖用户内容、框变空也不重注入（重注入即「无法删除」根因）；插入后框保持可编辑。
+        if not override.strip() and self._sug_dismissed_key != st.get("path"):
+            _sug = recommend.override_suggestions(st, hw, plan, binary, p, override)
+            if _sug:
+                self.ovr.config(state="normal")
+                self.ovr.insert("1.0",
+                                "# 建议（自动填写；去 # 前缀即应用，保留 # 即关闭）：\n"
+                                + "\n".join("# " + s for s in _sug) + "\n\n")
 
         lines = [f"引擎: {engine}（binary: {os.path.basename(binary)}）"]
         lines += [f"  - {n}" for n in eng_lines if n]
@@ -2541,14 +2864,44 @@ class App:
         # 与提示内容重复的告警不再重打（去重）
         warns = [w for w in (plan.get("warnings") or [])
                  if not any(h and h in w for h in hints)]
+        for w in warns:
+            self._log("⚠ " + w)   # 告警进主日志（info 面板按设计只显示 提示/注 行，⚠ 行 2869 过滤）
         if warns:
             lines.append("⚠ " + "; ".join(warns))
         if st.get("mmap_ok") is False:
             lines.append("警告: 该模型无法 mmap（NVMe/网络卷）→ 将整读入 RAM")
-        # 设了 moe-cache-mib 但无 CPU 专家（全 GPU，无 -ncmoe N>0 / -cmoe）→ 该 flag 已被 build_command 剔除
-        if str(p.get("moe_cache_mib", "0")).strip() not in ("0", "auto", "default", "不配置", "") \
-                and not recommend._has_cpu_experts(cmd):
-            lines.append("注: 已剔除 --moe-cache-mib（当前全专家在 GPU、无 -ncmoe N>0/-cmoe，缓存无效会致加载失败）；要启用请在自定义框加 --n-cpu-moe N 或 cpu-moe=on")
+        # 面板 moe-cache-mib 一律原样下发（规划器不删数据）；这里仅告警该引擎/条件下是否可用
+        _mcm_set = str(p.get("moe_cache_mib", "0")).strip() not in ("0", "auto", "default", "不配置", "")
+        if _mcm_set:
+            if engine != "tosh":
+                lines.append(f"⚠ --moe-cache-mib 已按面板下发，但 {engine} 引擎无 GPU backend（vanilla/ik 为纯 CPU 构建）→ 会报 'MoE cache requires a GPU backend' 致装载失败；要启用 MoE 缓存请用 tosh 引擎，或清除此值")
+            elif not recommend._has_cpu_experts(cmd):
+                lines.append("⚠ --moe-cache-mib 已下发，但当前全专家在 GPU（无 -ncmoe N>0/-cmoe）→ 无缓存对象会致装载失败；要启用请加 --n-cpu-moe N 或 cpu-moe=on，或清除此值")
+        # 12-03 主人定规：ik 的 -ngl/--agent/--cache-reuse 也一律原样下发（规划器不删数据）；
+        # 这里仅告警 ik 为纯 CPU fork 无这些旗标 → 会在 arg-parse 阶段报错退出（比 moe-cache
+        # 装载期失败更前置）；提示切 vanilla/tosh 引擎或清除这些值。
+        if recommend._is_ik_binary(binary):
+            _ik_bad = [f for f in ("-ngl", "--n-gpu-layers", "--agent", "--cache-reuse") if f in cmd]
+            if _ik_bad:
+                lines.append("⚠ " + "、".join(_ik_bad) + " 已按面板原样下发，但 ik 为纯 CPU fork 无这些旗标 → 会在 arg-parse 阶段报错退出；要跑 ik 请切 vanilla/tosh 引擎或清除这些值")
+        # KV/FA 耦合警告（ToshLLM 调优经验，12-03 借鉴）：V 量化但 FA 未开 → attention 回落 CPU
+        _kv_fa = recommend.kv_fa_warning(p.get("cache_type_v", ""),
+                                         str(p.get("flash_attn", "off")).strip() in ("on", "auto"))
+        if _kv_fa:
+            lines.append("注: " + _kv_fa)
+        # MTP 状态（12-05 主人新定规：是否启用由用户定）—— 仅当命令实含 spec 旗标才显示余量
+        # 状态；不擅自对「未启用」打「余量充足」之类行（避免显示像启用、命令没旗标的歧义）。
+        # 原 mtp_auto_skip（auto 余量门）分支已随 auto 档下线移除。
+        if recommend.is_mtp_model(st) and any(t.startswith("--spec-type") for t in cmd):
+            _head = recommend.mtp_headroom(st, hw, plan, p, binary)
+            if plan.get("_mtp_force_warned") and not _head["ok"]:
+                lines.append(f"ℹ MTP 强制开（95% 告警）：VRAM 余 ~{_head['free_gb']}g < 需 ~{_head['need_gb']}g（{_head['why']}），显存 >95% 占用")
+            elif _head["ok"]:
+                lines.append(f"ℹ MTP 已启用、余量充足：VRAM 余 ~{_head['free_gb']}g ≥ 需 ~{_head['need_gb']}g（{_head['why']}）")
+        # MoE 具体规划值（ToshLLM + Unsloth 12-03 融合）：给出 n-cpu-moe/ubatch/moe-cache-mib 具体数值
+        if st.get("is_moe"):
+            if "n_cmoe_recommended" in plan:
+                lines.append(f"ℹ MoE 规划：n-cpu-moe={plan['n_cmoe_recommended']}  ubatch={plan['ubatch_recommended']}  moe-cache-mib={plan['moe_cache_mib_recommended']}（面板可直接填入）")
         if self.dm_var.get() and st.get("is_moe"):
             n = "本机 dynamic-moe 规划器易因 VRAM/coverage 拒载，拒载后自动以 off 重试"
             if cpu_moe_on:
@@ -2670,7 +3023,7 @@ class App:
             self.ovr.delete("1.0", "end")
             self.ovr.insert("1.0", state.get("override") or "")
             eng = state.get("engine")
-            if eng in ("ik", "vanilla", "tosh", "auto"):
+            if eng in ("ik", "vanilla", "tosh", "tosh4", "auto"):
                 self.engine_var.set(eng)
             if "dynamic_moe" in state:
                 self.dm_var.set(bool(state.get("dynamic_moe")))
@@ -2847,10 +3200,21 @@ class App:
     def _spawn_env(self, bin_path):
         """Popen 环境：继承 os.environ；tosh 二进制自动追加 TOSH_FA_AMD=1
         （11-29 主人定规：AMD 机器上 tosh 引擎恒需手写 AMD FA 内核，并入引擎自动传递，
-        不设独立开关；vanilla/ik 不传）。显式单变量，非 b12650 已删的自动注入家族。"""
+        不设独立开关；vanilla/ik 不传）。AMD dGPU 大 MoE 再加 TOSH_METAL_MAX_BUFFER_MB=1024
+        （12-03 6800XT 16G 实测：全专家上卡无此 env 会 Metal 崩 0xe00002bd，加了即稳定）。
+        12-07 tosh4（自研 b1b770d build）再加 TOSH_CBP 命令缓冲流水（专家上传与 GPU 计算重叠，
+        实测 server 稳态 ~52 t/s，+58%）：TOSH_CBP=1 + TOSH_CBP_MAX_BUCKETS=48。"""
         env = os.environ.copy()
         if "tosh" in str(bin_path).lower():
             env["TOSH_FA_AMD"] = "1"
+            g = getattr(self, "hw", None)
+            gname = ((g.best_gpu or {}).get("name", "") if g else "").lower()
+            if "radeon" in gname or "amd" in gname:
+                env.setdefault("TOSH_METAL_MAX_BUFFER_MB", "1024")
+        # tosh4（自研 build）：命令缓冲流水提速（实测 +58%）
+        if "qwen4-tosh" in str(bin_path) or "toshllm/vendor/llama.cpp" in str(bin_path):
+            env.setdefault("TOSH_CBP", "1")
+            env.setdefault("TOSH_CBP_MAX_BUCKETS", "48")
         return env
 
     def _spawn(self, cmd):
@@ -2862,6 +3226,8 @@ class App:
             cmd_list = list(cmd)
         cmd_str = " ".join(cmd_list)
         self._last_cmd = cmd_str
+        # Plan vs actual diff (Unsloth _vram_fit_context_length 思路，12-03 借鉴)：保存启动时 plan 供 _reader 对比
+        self._launch_plan = getattr(self, "_last_plan", None)
         self._running_bin = cmd_list[0]   # 记录在用引擎二进制（升级轮次删除时保护该版本目录）
         self._dynamic_moe_used = "--dynamic-moe on" in cmd_str
 
@@ -2906,11 +3272,25 @@ class App:
         threading.Thread(target=self._health_poll, args=(port, host), daemon=True).start()
         self._set_run_ui(True)
         self.status.config(text="运行中…", foreground="#c77700")
+        self._update_log_model_name()
 
     def _reader(self):
         p = self.proc
+        _diff_done = False
+        _reader_lines = []
         for line in iter(p.stdout.readline, ""):
             self.q.put("OUT:" + line)
+            if not _diff_done:
+                _reader_lines.append(line)
+                # Plan vs actual diff（Unsloth 思路，12-03 借鉴）：
+                # 当拿到 offloaded N/M 与 n_ctx_seq 两行即可计算，发一次后停止
+                if hasattr(self, "_launch_plan") and self._launch_plan:
+                    actuals = recommend.parse_server_actuals(_reader_lines)
+                    diffs = recommend.plan_actual_diff(self._launch_plan, actuals)
+                    if diffs:
+                        for d in diffs:
+                            self.q.put("OUT:" + d)
+                        _diff_done = True
             # 自动回退：tosh 规划器拒载（VRAM/coverage）→ 用 dynamic-moe off 重跑一次
             if ("TOSH_AUTO found no configuration that fits" in line
                     or "PLAN_UNSUPPORTED" in line):
@@ -2970,6 +3350,8 @@ class App:
             self._log(f"已清理端口 {port}（PID: {killed}）")
         self._set_run_ui(False)
         self.status.config(text="停止中…", foreground="#c77700")
+        self._last_cmd = ""   # 清空运行命令 → 模型名标签复位
+        self._update_log_model_name()
 
     def _reap(self, proc):
         """后台回收线程（11-13）：SIGTERM 后最多等 5s → 仍存活则 SIGKILL 进程组 → 清端口。

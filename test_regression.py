@@ -96,11 +96,90 @@ def test_recommend_moe_clamps_ncmoe():
           "total_b": 7, "active_b": 7, "layers": 32, "kv_bpt": 1024*1024,
           "expert_gb": 2.0, "other_gb": 0, "ssm_state_gb": 0, "kv_layers": 32,
           "ssm_layers": 0, "expert_count": 8, "active_experts": 2, "mtp_layers": 0}
-    # 显式 ncmoe 越界 → warn 级别
-    plan = recommend.recommend(st, hw, ctx=65536, kv_type="q8_0", ncmoe=100)
-    assert plan.get("level") == "warn"
-    assert any("OOM" in w or "超预算" in w for w in plan.get("warnings", []))
-    ok("推荐引擎: MoE 显式 ncmoe 越界给 warn + OOM 警告")
+    # 12-05：显式 ncmoe=100 > 总层数 32 → 钳到 32（全专家上 CPU），钳制须显化在警告里
+    plan = recommend.recommend(st, hw, ctx=8192, kv_type="q8_0", ncmoe=100)
+    assert plan.get("n_cpu_moe") == 32, f"越界 ncmoe 应钳到总层数 32，实际 {plan.get('n_cpu_moe')}"
+    assert any("专家在 CPU" in w for w in plan.get("warnings", [])), plan.get("warnings")
+    # 大 ctx：本机 32G RAM 下 MoE 全 CPU + 65K ctx ≈ 40G > 72% 预算 → reject（机敏断言）
+    plan65 = recommend.recommend(st, hw, ctx=65536, kv_type="q8_0", ncmoe=100)
+    assert plan65.get("mode") in ("moe_split", "reject")
+    if plan65.get("mode") == "reject":
+        assert any("72%" in w for w in plan65.get("warnings", []))
+    ok("推荐引擎: MoE 显式 ncmoe 越界钳到总层数 + CPU 专家告警 / RAM 72% 门")
+
+
+def test_qwen4exp_planner_vanilla():
+    """12-05 主人定规（修订）：Qwen4（qwen4exp）特殊架构自动配置 ——
+    arch 门 + PLE SSD 懒存 + MTP 自动开（n-max 1）+ -np1/ctx-checkpoints0 自动注命令
+    （默认开、用户可显式关/覆盖）。确定性（预置缓存）。"""
+    import gguf_fast
+    hw = recommend.detect_hardware()
+    Q4 = "/Volumes/CT/models/Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf"
+    FAKE = "/tmp/fake-vanilla-b13002"
+    recommend._ENGINE_GPU_CACHE[FAKE] = False          # 纯 CPU 引擎
+    recommend._BIN_FLAG_CACHE[f"{FAKE}::--lazy-mode"] = True
+    recommend._BIN_FLAG_CACHE[f"{FAKE}::--ctx-checkpoints"] = True   # 预置：q4 架构自动注可确定性
+    if not os.path.exists(Q4):
+        raise AssertionError(f"Qwen4 测试文件缺失（机本地套件前提）: {Q4}")
+    st = recommend.model_stats(gguf_fast.parse_gguf_header(Q4))
+    assert st.get("arch") == "qwen4exp", f"应解析为 qwen4exp: {st.get('arch')}"
+    # 1) arch 门：qwen4exp 走 tosh4 独立 Metal 引擎（12-07：tosh app 不支持 Qwen4 → 另起炉灶加 tosh4）；
+    #    tosh4 二进制缺失时回退 vanilla 官方构建
+    eng, binp, notes = recommend.pick_engine(st, hw)
+    if os.path.exists(recommend.TOSH4_BIN):
+        assert eng == "tosh4", f"qwen4exp 应选 tosh4（独立引擎存在），实际 {eng}"
+        assert binp == recommend.TOSH4_BIN, f"tosh4 应指向独立引擎，实际 {binp}"
+    else:
+        assert eng == "vanilla", f"tosh4 缺失时 qwen4exp 应选 vanilla，实际 {eng}"
+    # 2) PLE 留 NVMe 的 CPU plan（不 reject：PLE 不计入 RAM）
+    plan = recommend.recommend(st, hw, ctx=65536, kv_type="q8_0", binary=FAKE)
+    assert plan.get("mode") in ("cpu_only", "moe_split"), \
+        f"mode={plan.get('mode')}（PLE 应走 NVMe，不该 reject）: {plan.get('warnings')}"
+    # 3) 12-05 主人定规（修订）：qwen4exp 架构自动配置 —— PLE SSD 懒存 + MTP + -np1 + ctx-checkpoints0
+    # 默认自动注命令（spec_type 信号值 auto）；不再走 # 建议行
+    pre = recommend.prefill(st, hw, binary=FAKE)
+    pre["spec_type"] = "auto"   # 信号值 → q4 MTP 架构自动开
+    plan_a = dict(plan)
+    cmd = recommend.build_command(st, hw, plan_a, FAKE, port=8099, params=dict(pre))
+    cs = " ".join(cmd)
+    for flag in ("--load-mode mmap", "--lazy-mode on", "-ot per_layer_token_embd=CPU",
+                 "-np 1", "--ctx-checkpoints 0"):
+        assert flag in cs, f"q4 架构自动配置应注 {flag}: {cs}"
+    for flag in ("--spec-type draft-mtp", "--spec-draft-model", "--spec-draft-n-max 1"):
+        assert flag in cs, f"q4 MTP 应自动开（n-max 1）{flag}: {cs}"
+    # q4 架构件已自动注 → 不再发 # 建议行（冗余）
+    sugs = recommend.override_suggestions(st, hw, plan_a, FAKE, dict(pre), "")
+    joined = " ".join(sugs)
+    for flag in ("--lazy-mode on", "-np 1", "--ctx-checkpoints 0", "--spec-type draft-mtp"):
+        assert flag not in joined, f"q4 架构自动注后不应再发 # 建议 {flag}: {sugs}"
+    # 3a) 用户显式关 MTP → 零 MTP 旗标，但 PLE/-np/ctx-checkpoints（架构件）保留
+    pre3 = dict(pre); pre3["spec_type"] = "off"
+    plan_o = dict(plan)
+    cs3 = " ".join(recommend.build_command(st, hw, plan_o, FAKE, port=8099, params=pre3))
+    assert "--spec-type" not in cs3 and "--spec-draft-model" not in cs3, f"q4 MTP off 应零 MTP 旗标: {cs3}"
+    assert "--lazy-mode on" in cs3 and "-np 1" in cs3, f"q4 MTP off 时 PLE/-np 架构件仍应开: {cs3}"
+    # 3b) 用户显式 n-max 保留
+    pre2 = dict(pre); pre2["spec_type"] = "draft-mtp"; pre2["spec_draft_n_max"] = "2"
+    cs2 = " ".join(recommend.build_command(st, hw, dict(plan), FAKE, port=8099, params=pre2))
+    assert "--spec-draft-n-max 2" in cs2, f"显式 n-max 应保留: {cs2}"
+    # 3c) 用户覆盖 -np/ctx-checkpoints → 用户值赢（架构自动注让位、不重复）
+    plan_u = dict(plan)
+    csu = " ".join(recommend.build_command(st, hw, plan_u, FAKE, port=8099, params=dict(pre),
+                                            override_args="-np 4 --ctx-checkpoints 1"))
+    assert "-np 4" in csu and "--ctx-checkpoints 1" in csu, f"用户覆盖应赢: {csu}"
+    assert csu.count("-np") == 1 and csu.count("--ctx-checkpoints") == 1, f"不应重复: {csu}"
+    # 5) 引擎不支持 --lazy-mode → PLE 不注 + 告警（架构自动注跳过）
+    FAKE2 = "/tmp/fake-no-lazy"
+    recommend._ENGINE_GPU_CACHE[FAKE2] = False
+    recommend._BIN_FLAG_CACHE[f"{FAKE2}::--lazy-mode"] = False
+    recommend._BIN_FLAG_CACHE[f"{FAKE2}::--ctx-checkpoints"] = False
+    plan2 = recommend.recommend(st, hw, ctx=65536, kv_type="q8_0", binary=FAKE2)
+    cmd2 = " ".join(recommend.build_command(st, hw, plan2, FAKE2, port=8099,
+                                            params=dict(recommend.prefill(st, hw, binary=FAKE2))))
+    assert "--lazy-mode" not in cmd2, f"不支持 lazy-mode 的引擎不应注入: {cmd2}"
+    assert any("不支持" in w and "lazy-mode" in w for w in plan2.get("warnings", [])), \
+        f"引擎不支持 lazy-mode 应告警: {plan2.get('warnings')}"
+    ok("Qwen4(qwen4exp) 特殊架构自动配置: PLE SSD 懒存 + MTP 自动开 + -np1/ctx-checkpoints0（用户可关/覆盖）")
 
 
 # ============== prefill ==============
@@ -112,38 +191,56 @@ def test_prefill_moe_uses_ngl999():
           "ssm_layers": 0, "expert_count": 8, "active_experts": 2, "mtp_layers": 0}
     pre = recommend.prefill(st, hw)
     assert pre.get("ngl") == "999", f"MoE 预填 ngl 应为 999，实际 {pre.get('ngl')}"
-    # 11-27 清理：预填不再带 MoE 残留（dynamic-moe 开关由用户手控，不自动灌值）
-    for k in ("ncpu_moe", "cpu_moe", "moe_cache_mib", "dynamic_moe"):
+    # 12-03 融合：MoE 规划具体值（ubatch/moe-cache-mib）进入 prefill；
+    # ncpu_moe 面板默认 "auto"（build_command 跳过），建议值仅在信息面板/自定义框提示
+    assert pre.get("ncpu_moe") == "auto", f"MoE 预填 ncpu_moe 应为 auto，实际 {pre.get('ncpu_moe')}"
+    assert "ubatch" in pre, f"MoE 预填应含 ubatch: {pre}"
+    if pre.get("moe_cache_mib"):
+        assert "moe_cache_mib" in pre
+    # dynamic_moe/cpu_moe 仍不自动灌值（由用户手控）
+    for k in ("cpu_moe", "dynamic_moe"):
         assert k not in pre, f"MoE 预填不应含 {k}: {pre}"
-    ok("Prefill: MoE → ngl=999（无 MoE 残留预填）")
+    ok("Prefill: MoE → ngl=999 + ncpu_moe=auto + 规划值(ubatch[+moe_cache_mib])；cpu_moe/dynamic_moe 不自动灌值")
 
 
 def test_prefill_dense_reject_gpu_ram_budget():
     hw = recommend.detect_hardware()
-    # 15.7G dense > 8G VRAM → reject_gpu 纯 CPU；kv_bpt=98304 (≈96KiB/token,
-    # 27B f16→q8_0 真实量级)：RAM budget 21.04GiB 下 65536 需 21.39GiB 超预算，
-    # 32768 需 19.89GiB 可容纳 → RAM 重选应取 32768
+    # 15.7G dense：8G VRAM → reject_gpu 纯 CPU(ngl=0)；16G VRAM → cpu_partial。
+    # 核心断言是 RAM 预算重选 ctx=32768（65536 需 21.39GiB 超 21.04GiB，32768 需 19.89GiB 可容）。
     st = {"name": "test", "path": "/tmp/test.gguf", "file_gb": 15.7, "is_moe": False,
           "total_b": 27, "active_b": 27, "layers": 48, "kv_bpt": 98304,
           "expert_gb": 0, "other_gb": 0, "ssm_state_gb": 0, "kv_layers": 48,
           "ssm_layers": 0, "expert_count": 0, "active_experts": 0, "mtp_layers": 0,
           "mmap_ok": False}
     pre = recommend.prefill(st, hw)
-    assert pre.get("ngl") == "0", f"Dense reject_gpu 应 ngl=0，实际 {pre.get('ngl')}"
-    assert pre.get("ctx") == "32768", f"Dense 纯 CPU RAM 预算内应 ctx=32768，实际 {pre.get('ctx')}"
-    ok("Prefill: Dense reject_gpu → ngl=0 + ctx=32768 (RAM budget)")
+    # 硬件自适应（8G vs 16G 档）：
+    #   8G  VRAM：15.7*0.5=7.85G>7G → reject_gpu 纯 CPU → ngl=0；RAM 预算重选 ctx=32768
+    #   16G VRAM：7.85G<15G → cpu_partial：ngl 按 VRAM 预算实算 ngl_partial（12-03 着重优化：
+    #              不再盲取 layers//2=24；budget 15g − kv 3.18 − compute 1.22 − Metal 工作集余量
+    #              1.5g（实测 44 层 OK/50 层卡死边界）→ 可上 9.1G = 27.8 层 → int−1 余量 = 26）；
+    #              cpu_partial 非 reject_gpu，RAM 重选不触发 → ctx 保持首档 65536
+    if hw.vram_gb >= 15.0:
+        expected_ngl, expected_ctx = "26", "65536"
+    else:
+        expected_ngl, expected_ctx = "0", "32768"
+    assert pre.get("ngl") == expected_ngl, \
+        f"Dense 15.7G @{hw.vram_gb:.0f}G VRAM 应 ngl={expected_ngl}，实际 {pre.get('ngl')}"
+    assert pre.get("ctx") == expected_ctx, \
+        f"Dense 15.7G @{hw.vram_gb:.0f}G VRAM 应 ctx={expected_ctx}，实际 {pre.get('ctx')}"
+    ok(f"Prefill: Dense 15.7G @{hw.vram_gb:.0f}G VRAM → ngl={expected_ngl} + ctx={expected_ctx}")
 
 
 def test_prefill_batch_ubatch_prefill_optimized():
     hw = recommend.detect_hardware()
-    # MoE
+    # MoE：prefill 现在带规划 ubatch（ToshLLM pick_ub 逻辑：512/1024/2048 视 VRAM 余量与 ctx）
     st_moe = {"name": "test", "path": "/tmp/test.gguf", "file_gb": 5.0, "is_moe": True,
               "total_b": 7, "active_b": 7, "layers": 32, "kv_bpt": 1024*1024,
               "expert_gb": 2.0, "other_gb": 0, "ssm_state_gb": 0, "kv_layers": 32,
               "ssm_layers": 0, "expert_count": 8, "active_experts": 2, "mtp_layers": 0}
     pre_moe = recommend.prefill(st_moe, hw)
-    assert pre_moe.get("batch") == "4096" and pre_moe.get("ubatch") == "1024", \
-        f"MoE prefill batch/ubatch 应为 4096/1024，实际 {pre_moe.get('batch')}/{pre_moe.get('ubatch')}"
+    assert pre_moe.get("batch") == "4096", f"MoE prefill batch 应为 4096，实际 {pre_moe.get('batch')}"
+    assert pre_moe.get("ubatch") in ("512", "1024", "2048"), \
+        f"MoE prefill ubatch 应为 512/1024/2048 之一，实际 {pre_moe.get('ubatch')}"
     # Dense
     st_dense = {"name": "test", "path": "/tmp/test.gguf", "file_gb": 5.0, "is_moe": False,
                 "total_b": 7, "active_b": 7, "layers": 32, "kv_bpt": 1024*1024,
@@ -152,7 +249,7 @@ def test_prefill_batch_ubatch_prefill_optimized():
     pre_dense = recommend.prefill(st_dense, hw)
     assert pre_dense.get("batch") == "2048" and pre_dense.get("ubatch") == "512", \
         f"Dense prefill batch/ubatch 应为 2048/512，实际 {pre_dense.get('batch')}/{pre_dense.get('ubatch')}"
-    ok("Prefill: batch/ubatch 预填优化值 (MoE 4096/1024, Dense 2048/512)")
+    ok("Prefill: batch/ubatch 预填优化值 (MoE 4096/512|1024|2048, Dense 2048/512)")
 
 
 # ============== build_command: default/auto/skip 语义 ==============
@@ -239,6 +336,7 @@ def test_build_cmd_specific_values():
     hw = make_hw()
     st = make_st()
     plan = recommend.recommend(st, hw, ctx=4096, kv_type="q8_0")
+    # 面板值一律原样下发（规划器不删数据）：moe-cache-* 与引擎无关，通用二进制也保留
     cmd = recommend.build_command(st, hw, plan, "llama-server", params={
         "ngl": "32", "threads": "8", "cpu_moe": "on",
         "moe_cache_mib": "1536", "moe_cache_cpu_share": "0.5",
@@ -269,12 +367,27 @@ def test_build_cmd_specific_values():
               "--reasoning-effort low", "--reasoning-format deepseek",
               "--mmproj /path/to/mmproj.gguf", "--mmproj-device gpu",
               "--image-min-tokens 512", "--image-max-tokens 8192",
-              "--batch-size 1024", "--ubatch-size 256", "--no-warmup",
+              "-b 1024", "--ubatch-size 256", "--no-warmup",
               "--swa-full", "--cache-reuse 2048",
               "--cache-ram 4096", "--repeat-last-n 256"]
     for c in checks:
         assert c in cmd_str, f"缺少预期参数: {c} (命令: {cmd_str})"
     ok("build_command: 具体数值 → 全部按面板值下发")
+
+
+def test_build_cmd_moe_cache_engine_gate():
+    # 12-03 主人定规：面板值一律原样下发（规划器只提建议、不删数据），即使某引擎下会致装载失败。
+    # 故 --moe-cache-mib / --moe-cache-cpu-share 与引擎无关，任何二进制都保留（有效性告警由 GUI 信息面板负责）。
+    hw = make_hw()
+    st = make_st(is_moe=True)
+    plan = recommend.recommend(st, hw, ctx=4096, kv_type="q8_0")
+    params = {"cpu_moe": "on", "moe_cache_mib": "1536", "moe_cache_cpu_share": "0.5"}
+    for bad in ("llama-server", "/opt/vanilla/llama-server", "/opt/ik/bin/llama-server", "/opt/tosh/llama-server"):
+        cmd = recommend.build_command(st, hw, plan, bad, params=dict(params))
+        cmd_str = " ".join(cmd)
+        assert "--moe-cache-mib 1536" in cmd_str, f"面板值应原样下发（不因引擎剔除）: {bad} → {cmd_str}"
+        assert "--moe-cache-cpu-share 0.5" in cmd_str, f"面板值应原样下发（不因引擎剔除）: {bad} → {cmd_str}"
+    ok("build_command: moe-cache-* 一律原样下发（不删数据；有效性告警归 GUI）")
 
 
 def test_build_cmd_moe_params_only_for_moe():
@@ -408,6 +521,65 @@ def test_build_cmd_override_conflict_resolution():
     assert "-c 4096" in cmd_str
     assert "--ctx-size 8192" not in cmd_str
     ok("build_command: 自定义覆盖同名族去重，用户值胜出")
+
+
+def test_override_conflicts_distinguishes_append():
+    """12-03 修 bug：自定义覆盖提示不得把「面板没有同名参数」误报成「已覆盖同名」。
+    override_conflicts：交集=真覆盖（面板也有该族）；差集=面板无同名、纯追加。"""
+    import recommend as R
+    # 面板命令含 ctx / flash-attn / cache-reuse 族；不含 n-cpu-moe
+    panel = ['llama-server', '-m', 'x.gguf', '--host', '127.0.0.1', '--port', '8080',
+             '-ngl', '999', '--ctx-size', '65536', '--flash-attn', 'on', '--cache-reuse', '256']
+    o, a = R.override_conflicts(panel, '--ctx-size 131072')
+    assert any('ctx-size' in s for s in o), f"面板有 ctx、用户 -c 应为覆盖: {o}"
+    assert not a, f"不应进 appended_only: {a}"
+    o2, a2 = R.override_conflicts(panel, '--n-cpu-moe 32')
+    assert not o2, f"面板无 n-cpu-moe，不得报「已覆盖同名」: {o2}"
+    assert any(('n-cpu-moe' in s or 'ncmoe' in s) for s in a2), f"应归 appended_only: {a2}"
+    ok("override_conflicts: 面板同名→覆盖、无同名→追加（不误报）")
+
+
+def test_apply_prefill_zone3_untouched():
+    """12-03 定规：选模型时规划器自动填 ①② 加载区；③区（采样/思考）不动。
+    库层 prefill 即便带 ③区键（jinja），GUI 层 _apply_prefill 也不套用/不复位 ③区。"""
+    import os, sys, tempfile
+    import tkinter as tk
+    root = tk.Tk(); root.withdraw()
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import gui as gui_mod
+    import recommend as rec
+    app = gui_mod.App(root); root.update()
+    tmp = tempfile.NamedTemporaryFile(suffix=".json", delete=False); tmp.close()
+    old_sf = gui_mod.STATE_FILE
+    gui_mod.STATE_FILE = tmp.name
+    try:
+        app.selected = {"path": "/tmp/z3test.gguf", "name": "z3test.gguf",
+                        "is_moe": False, "total_b": 9, "file_gb": 5.0, "layers": 32}
+        # ③区哨兵值（≠spec 默认、≠prefill 值，便于断言未被动）
+        app.pv["jinja"].set("off")
+        app.pv["temp"].set("0.1")
+        app.pv["seed"].set("1234")
+        # 桩：库层 prefill 返回 ①②键 + ③区 jinja（验证 ③ 不被套用）。
+        # 12-05 契约：prefill(st, hw, kv_type=..., binary=...) — binary 为引擎感知参数
+        orig = rec.prefill
+        rec.prefill = lambda st2, hw2, kv_type="q8_0", binary=None: {
+            "ngl": "8", "threads": "8", "ctx": "8192", "cache_type_k": "q8_0", "jinja": "on"}
+        try:
+            app._apply_prefill()
+        finally:
+            rec.prefill = orig
+        # ①② 被填
+        assert app.pv["threads"].get() == "8", f"① threads 应预填: {app.pv['threads'].get()}"
+        assert app.pv["ctx"].get() == "8192", f"② ctx 应预填: {app.pv['ctx'].get()}"
+        assert app.pv["ngl"].get() == "8", f"① ngl 应预填: {app.pv['ngl'].get()}"
+        # ③ 区不动（哨兵保留：既没复位默认、也没被 prefill 叠加）
+        assert app.pv["jinja"].get() == "off", f"③ jinja 不应被规划器动: {app.pv['jinja'].get()}"
+        assert app.pv["temp"].get() == "0.1", f"③ temp 不应被动: {app.pv['temp'].get()}"
+        assert app.pv["seed"].get() == "1234", f"③ seed 不应被动: {app.pv['seed'].get()}"
+    finally:
+        gui_mod.STATE_FILE = old_sf
+        root.destroy()
+    ok("apply_prefill: ①② 预填、③区(jinja/temp/seed) 不动")
 
 
 def test_build_cmd_spec_draft_model_guard():
@@ -664,8 +836,10 @@ def test_green_chain_headless():
 
 def test_cache_reuse_default_256():
     """11-29 主人定规：GUI 生成指令默认写入 --cache-reuse 256（_params 注入）；
-    用户自定义参数框 --cache-reuse N 覆盖（同名族去重，用户值胜出）；
-    ik 引擎自动剥该旗标（不支持）"""
+    用户自定义参数框 --cache-reuse N 覆盖（同名族去重，用户值胜出）。
+    12-03 主人定规「ik 清默认」：ik 纯 CPU fork 不支持 --cache-reuse →
+    ik 引擎下 _params 默认不注入 cache_reuse（清默认）；
+    若用户手填（override_args）仍原样下发（+ GUI 告警）"""
     import tkinter as tk
     root = tk.Tk()
     root.withdraw()
@@ -676,26 +850,75 @@ def test_cache_reuse_default_256():
     st = make_st()
     hw = make_hw()
     plan = recommend.recommend(st, hw, ctx=4096)
-    # 1) _params 默认注入 256（面板无 cache_reuse 控件）
+
+    # 1) vanilla 引擎：_params 注入 cache_reuse=256
+    app.engine_var.set("vanilla")
     p = app._params()
     assert p.get("cache_reuse") == "256", \
-        f"_params 应注入 cache_reuse=256，实际 {p.get('cache_reuse')!r}"
-    # 2) 默认命令含 --cache-reuse 256
+        f"vanilla: _params 应注入 cache_reuse=256，实际 {p.get('cache_reuse')!r}"
+
+    # 2) vanilla 默认命令含 --cache-reuse 256
     cmd = recommend.build_command(st, hw, plan, "llama-server", params=p)
     assert "--cache-reuse" in cmd and cmd[cmd.index("--cache-reuse") + 1] == "256", \
-        f"默认命令应含 --cache-reuse 256: {cmd}"
+        f"vanilla 默认命令应含 --cache-reuse 256: {cmd}"
+
     # 3) 用户自定义框覆盖 → 用户值胜出且只出现一次
     cmd2 = recommend.build_command(st, hw, plan, "llama-server",
                                    params=p, override_args="--cache-reuse 512")
     assert cmd2.count("--cache-reuse") == 1, f"覆盖后应只剩一个 --cache-reuse: {cmd2}"
     assert cmd2[cmd2.index("--cache-reuse") + 1] == "512", \
         f"用户自定义 --cache-reuse 512 应胜出: {cmd2}"
-    # 4) ik 引擎自动剥（纯 CPU fork 无该旗标）
-    cmd3 = recommend.build_command(st, hw, plan, "/Volumes/CT/ik/bin/llama-server",
-                                   params=p)
-    assert "--cache-reuse" not in cmd3, f"ik 引擎应剥 --cache-reuse: {cmd3}"
+
+    # 4) ik 引擎：_params 默认不注入 cache_reuse（ik 清默认）
+    app.engine_var.set("ik")
+    p_ik = app._params()
+    assert "cache_reuse" not in p_ik, f"ik: _params 默认不应注入 cache_reuse，实际 {p_ik.get('cache_reuse')!r}"
+
+    # 5) ik + 无 cache_reuse → 命令不含 --cache-reuse
+    cmd_ik = recommend.build_command(st, hw, plan, "/Volumes/CT/ik/bin/llama-server",
+                                     params=p_ik)
+    assert "--cache-reuse" not in cmd_ik, f"ik 默认无 cache_reuse，命令不应含: {cmd_ik}"
+
+    # 6) ik + 用户显式 override --cache-reuse 512 → 原样下发（+ GUI 告警）
+    cmd_ik2 = recommend.build_command(st, hw, plan, "/Volumes/CT/ik/bin/llama-server",
+                                      params=p_ik, override_args="--cache-reuse 512")
+    assert "--cache-reuse" in cmd_ik2 and cmd_ik2[cmd_ik2.index("--cache-reuse") + 1] == "512", \
+        f"ik 手填 --cache-reuse 512 应原样下发: {cmd_ik2}"
+
     root.destroy()
-    ok("cache-reuse 默认 256: _params 注入，生成指令含 --cache-reuse 256；自定义框覆盖；ik 剥除")
+    ok("cache-reuse: vanilla 默认 256；ik 清默认；ik 手填原样下发")
+
+
+def test_cpu_affinity_ik_inject():
+    """ik c9643ae+ 新旗标 --cpu-affinity（P 核 pin，35B tg128 实测 +4.1%）：
+    recommend.build_command 对 ik 引擎自动注入（探测二进制支持性），vanilla 不注入；
+    用户 override 已含则不重复；旧版二进制（不支持）不注入。"""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import recommend
+    st = make_st()
+    hw = make_hw()
+    plan = recommend.recommend(st, hw, ctx=4096)
+    ik_bin = "/Volumes/CT/ik/bin/llama-server"
+    supported = recommend._ik_supports_cpu_affinity(ik_bin)  # 真探测一次
+    # 1) vanilla 命令不含
+    cmd_v = recommend.build_command(st, hw, plan, "llama-server")
+    assert "--cpu-affinity" not in cmd_v, f"vanilla 引擎不应带 --cpu-affinity: {cmd_v}"
+    # 2) ik 命令自动注入（二进制支持时），且只一次
+    recommend._IK_CPU_AFFINITY_OK = None
+    cmd_ik = recommend.build_command(st, hw, plan, ik_bin)
+    if supported:
+        assert cmd_ik.count("--cpu-affinity") == 1, \
+            f"ik 命令应恰含一个 --cpu-affinity: {cmd_ik}"
+    # 3) 用户 override 已含 → 不重复注入
+    recommend._IK_CPU_AFFINITY_OK = True
+    cmd_u = recommend.build_command(st, hw, plan, ik_bin, override_args="--cpu-affinity")
+    assert cmd_u.count("--cpu-affinity") == 1, f"override 已含则勿重复: {cmd_u}"
+    # 4) 二进制不支持（旧 11f5e7c）→ 不注入
+    recommend._IK_CPU_AFFINITY_OK = False
+    cmd_old = recommend.build_command(st, hw, plan, ik_bin)
+    assert "--cpu-affinity" not in cmd_old, "二进制不支持时不应注入: " + str(cmd_old)
+    recommend._IK_CPU_AFFINITY_OK = None
+    ok("ik --cpu-affinity: 支持则自动注入 / vanilla 不带 / override 不重复 / 不支持不注入")
 
 
 def test_gui_headless_37_params():
@@ -815,6 +1038,36 @@ def test_state_persistence_save_load():
         assert data[key]["port"] == "9000"
         assert data[key]["host"] == "0.0.0.0"
         assert data[key]["override"] == "-c 4096"
+        # 12-03：dynamic_moe 必须随状态持久化（35B 裸配置 -ngl99+dm off 整机 OOM 崩溃的回归门）
+        app.dm_var.set(True)
+        app._save_state_entry()
+        with open(gui_mod.STATE_FILE, encoding="utf-8") as f:
+            data2 = json.load(f)
+        assert data2[key]["dynamic_moe"] == "on", "dynamic_moe=on 未持久化"
+        app.dm_var.set(False)
+        app._save_state_entry()
+        with open(gui_mod.STATE_FILE, encoding="utf-8") as f:
+            data2 = json.load(f)
+        assert data2[key]["dynamic_moe"] == "off", "dynamic_moe=off 未持久化"
+        # 12-03 修复回归门（读回端）：恢复必须从 entry 顶层读 dynamic_moe（此前误从 params 读 → 永远查不到 → 落回 off）。
+        # 模拟「GUI 重启后切回该模型」：新实例 dm_var 为初值 False（不触发 save trace、不覆盖文件），
+        # 故先临时中和 _save_state_entry，避免 .set() 重存把文件里的 on/off 冲掉。
+        app.dm_var.set(True)
+        app._save_state_entry()                     # 落盘 entry["dynamic_moe"]="on"
+        real_save = app._save_state_entry
+        app._save_state_entry = lambda *a, **k: None  # 中和：本轮 .set() 不再重存
+        app.dm_var.set(False)                       # 内存回 off（文件仍是 on）
+        app._restore_model_state()                   # 应从 entry 顶层读回 on
+        assert app.dm_var.get() is True, "恢复端未从 entry 顶层读回 dynamic_moe=on（仍落 off）"
+        # off 方向：恢复真实 save，落盘 off；再中和、内存置 on，应读回 off
+        app._save_state_entry = real_save
+        app.dm_var.set(False)                        # 触发真实 save → 文件 "off"
+        app._save_state_entry()
+        app._save_state_entry = lambda *a, **k: None
+        app.dm_var.set(True)                         # 内存 on（文件仍 off）
+        app._restore_model_state()
+        assert app.dm_var.get() is False, "恢复端未读回 dynamic_moe=off"
+        app._save_state_entry = real_save            # 还原
     finally:
         root.destroy()
         gui_mod.STATE_FILE = old_state_file
@@ -822,7 +1075,7 @@ def test_state_persistence_save_load():
             os.remove(tmp.name)
         except Exception:
             pass
-    ok("状态持久化: 按模型路径保存/加载面板/引擎/端口/host/覆盖")
+    ok("状态持久化: 按模型路径保存/加载面板/引擎/端口/host/覆盖/dynamic_moe")
 
 
 # ============== 集成端到端 ==============
@@ -855,11 +1108,335 @@ def test_integration_35b_moe_e2e():
     assert "--cache-type-k q8_0" in cmd_str, "默认 KV q8_0"
     assert "--flash-attn on" in cmd_str, "MoE 大 ctx 开 flash-attn"
     assert "--ctx-size 65536" in cmd_str, "默认 ctx 65536"
-    assert "--batch-size 4096" in cmd_str, "MoE prefill batch 4096"
-    assert "--ubatch-size 1024" in cmd_str, "MoE prefill ubatch 1024"
+    assert "-b 4096" in cmd_str, "MoE prefill batch 4096（短形 -b）"
+    assert "--ubatch-size 512" in cmd_str, "MoE prefill ubatch 512（VRAM 紧张时规划器给 512）"
     assert "--agent" in cmd_str, "agent=on"
     assert "--jinja" in cmd_str, "jinja=on"
     ok("集成 E2E: 35B MoE → tosh/-ngl 999/无自动 ncmoe(oom 提示)/q8_0/fa/ctx65536/batch4096/ub1024/agent/jinja")
+
+
+def test_mtp_auto_promote_gpu():
+    """12-05 主人新定规：是否启用投机解码由用户定 —— GPU + MTP 模型 + spec_type=auto →
+    命令零 spec 旗标；MTP 建议行（draft-mtp n-max 6，无 ngram-mod）由 override_suggestions 给出。"""
+    import recommend as R
+    st = {"name": "test-MTP.gguf", "path": "/tmp/test-MTP.gguf", "is_moe": False,
+          "total_b": 9, "file_gb": 5.2, "layers": 32, "mtp_layers": 3,
+          "expert_gb": 0, "other_gb": 0, "kv_bpt": 0.0,
+          "ssm_state_gb": 0.0, "kv_layers": 0, "ssm_layers": 0,
+          "expert_count": 0, "active_experts": 0, "active_b": 9}
+    hw = R.Hardware(ram_gb=64, physical_cores=12, logical_cores=24,
+                    cpu_brand="Test", gpus=[{"name": "Test", "vram_gb": 24, "integrated": False}],
+                    ram_bw_gbps=48.0, metal_compute=True, vulkan_compute=False)
+    plan = R.recommend(st, hw, ctx=8192, kv_type="q8_0")
+    # auto 档：命令里零 spec 旗标（不自动启用）
+    cmd = R.build_command(st, hw, plan, "llama-server",
+                          params={"spec_type": "auto", "spec_draft_n_max": "default"}, override_args="")
+    cmd_str = " ".join(cmd)
+    assert "--spec-type" not in cmd_str, f"12-05：auto 档不再自动启用 MTP: {cmd_str}"
+    # 建议行：GPU preset n-max 6、不串 ngram-mod（GUI 填入覆盖框，用户去 # 才应用）
+    sugs = R.override_suggestions(st, hw, plan, "llama-server", {"spec_type": "auto"}, "")
+    spec_sug = [s for s in sugs if s.startswith("--spec-type")]
+    assert any("--spec-type draft-mtp" in s and "--spec-draft-n-max 6" in s for s in spec_sug), \
+        f"GPU MTP 建议行应 n-max 6: {sugs}"
+    assert not any("ngram-mod" in s for s in sugs), f"GPU 不建议 ngram-mod: {sugs}"
+    # 应用建议（去 #）→ 生效
+    sugs_applied = [s for s in sugs if s.startswith("--spec-type draft-mtp")][0]
+    cmd_ap = R.build_command(st, hw, dict(plan), "llama-server",
+                             params={"spec_type": "off"}, override_args=sugs_applied)
+    s_ap = " ".join(cmd_ap)
+    assert "--spec-type draft-mtp" in s_ap and "--spec-draft-n-max 6" in s_ap, \
+        f"应用 MTP 建议行后应启用: {s_ap}"
+    # 用户显式选 draft-mtp（面板值）→ 同样套 preset
+    cmd3 = R.build_command(st, hw, dict(plan), "llama-server",
+                           params={"spec_type": "draft-mtp", "spec_draft_n_max": "default"}, override_args="")
+    cmd_str3 = " ".join(cmd3)
+    assert "--spec-type draft-mtp" in cmd_str3 and "--spec-draft-n-max 6" in cmd_str3, \
+        f"显式 draft-mtp 应套 GPU preset n-max 6: {cmd_str3}"
+    ok("MTP 用户定规(12-05): auto 档零旗标；建议行 n-max 6；去 # 应用/显式选 均启用 preset")
+
+
+def test_mtp_tosh_nmax_clamp():
+    """tosh 引擎 n-max 上限 5（12-03 实测：tosh 传 6 → "invalid argument" 启动失败）：
+    显式选 draft-mtp 时 GPU preset 用 5；面板显式 6+ 钳到 5 并告警；vanilla 不受影响（仍 6）。
+    （12-05 新定规后 preset 只在「用户显式选 MTP」时套用，auto 档不再触发）"""
+    import recommend as R
+    st = {"name": "test-MTP.gguf", "path": "/tmp/test-MTP.gguf", "is_moe": False,
+          "total_b": 9, "file_gb": 5.2, "layers": 32, "mtp_layers": 3,
+          "expert_gb": 0, "other_gb": 0, "kv_bpt": 0.0,
+          "ssm_state_gb": 0.0, "kv_layers": 0, "ssm_layers": 0,
+          "expert_count": 0, "active_experts": 0, "active_b": 9}
+    hw = R.Hardware(ram_gb=64, physical_cores=12, logical_cores=24,
+                    cpu_brand="Test", gpus=[{"name": "Test", "vram_gb": 16, "integrated": False}],
+                    ram_bw_gbps=48.0, metal_compute=True, vulkan_compute=False)
+    tosh_bin = "/Applications/ToshLLM.app/Contents/Resources/bin/llama-server"
+    # 1) preset：显式 draft-mtp + n-max default → tosh GPU 用 5（不用 6）
+    plan = R.recommend(st, hw, ctx=8192, kv_type="q8_0")
+    cmd = R.build_command(st, hw, plan, tosh_bin,
+                          params={"spec_type": "draft-mtp", "spec_draft_n_max": "default"}, override_args="")
+    cmd_str = " ".join(cmd)
+    assert "--spec-draft-n-max 5" in cmd_str, f"tosh 显式 MTP GPU preset 应为 n-max 5: {cmd_str}"
+    assert "--spec-draft-n-max 6" not in cmd_str, f"tosh 不应出 n-max 6: {cmd_str}"
+    # 2) 显式 6 → 钳到 5 + 告警
+    plan2 = R.recommend(st, hw, ctx=8192, kv_type="q8_0")
+    cmd2 = R.build_command(st, hw, plan2, tosh_bin,
+                           params={"spec_type": "draft-mtp", "spec_draft_n_max": "6"}, override_args="")
+    cmd_str2 = " ".join(cmd2)
+    assert "--spec-draft-n-max 5" in cmd_str2 and "--spec-draft-n-max 6" not in cmd_str2, \
+        f"tosh 显式 6 应钳到 5: {cmd_str2}"
+    assert any("n-max" in w for w in plan2.get("warnings", [])), \
+        f"钳制告警缺失: {plan2.get('warnings')}"
+    # 3) vanilla（非 tosh）不受影响：显式 MTP preset 仍 6
+    plan3 = R.recommend(st, hw, ctx=8192, kv_type="q8_0")
+    cmd3 = R.build_command(st, hw, plan3, "llama-server",
+                           params={"spec_type": "draft-mtp", "spec_draft_n_max": "default"}, override_args="")
+    assert "--spec-draft-n-max 6" in " ".join(cmd3), "vanilla 显式 MTP preset 应仍为 n-max 6"
+    ok("MTP tosh n-max 钳制: 显式选 MTP 时 preset 5 / 显式 6+ 钳到 5 带告警 / vanilla 不受影响(6)")
+
+
+def test_mtp_auto_promote_cpu_chain():
+    """12-05 主人新定规：CPU/Mac + MTP 模型 + spec_type=auto → 命令零 spec 旗标；
+    建议行 = draft-mtp n-max 3 + ngram-mod 链（GUI 填覆盖框，用户去 # 才应用）"""
+    import recommend as R
+    st = {"name": "test-mtp-draft.gguf", "path": "/tmp/test-mtp-draft.gguf", "is_moe": False,
+          "total_b": 7, "file_gb": 4.1, "layers": 28, "mtp_layers": 0,
+          "expert_gb": 0, "other_gb": 0, "kv_bpt": 0.0,
+          "ssm_state_gb": 0.0, "kv_layers": 0, "ssm_layers": 0,
+          "expert_count": 0, "active_experts": 0, "active_b": 7}
+    hw = R.Hardware(ram_gb=32, physical_cores=8, logical_cores=16,
+                    cpu_brand="Test", gpus=[],
+                    ram_bw_gbps=48.0, metal_compute=False, vulkan_compute=False)
+    plan = R.recommend(st, hw, ctx=4096, kv_type="q8_0")
+    cmd = R.build_command(st, hw, plan, "/fake/llama-server",
+                          params={"spec_type": "auto", "spec_draft_n_max": "default"}, override_args="")
+    cmd_str = " ".join(cmd)
+    assert "--spec-type" not in cmd_str, f"12-05：auto 档不再自动启用 MTP: {cmd_str}"
+    # 建议行：CPU draft-mtp n-max 3 + ngram-mod 链
+    sugs = R.override_suggestions(st, hw, plan, "/fake/llama-server",
+                                  {"spec_type": "auto", "spec_draft_n_max": "default"}, "")
+    assert any("--spec-type draft-mtp" in s and "--spec-draft-n-max 3" in s for s in sugs), \
+        f"CPU MTP 建议行应 n-max 3: {sugs}"
+    assert any("--spec-type ngram-mod" in s and "--spec-ngram-mod-n-match 24" in s
+               and "--spec-ngram-mod-n-min 48" in s and "--spec-ngram-mod-n-max 6" in s
+               for s in sugs), f"CPU 应含 ngram-mod 建议行: {sugs}"
+    # 应用建议（去 #）→ 两行都生效
+    cmd_ap = R.build_command(st, hw, dict(plan), "/fake/llama-server",
+                             params={"spec_type": "off"}, override_args="\n".join(sugs))
+    s_ap = " ".join(cmd_ap)
+    assert "--spec-type draft-mtp" in s_ap and "--spec-type ngram-mod" in s_ap, \
+        f"应用建议行后应含两行 spec 旗标: {s_ap}"
+    ok("MTP 用户定规(12-05): CPU/Mac auto 档零旗标；建议行 n-max 3 + ngram-mod 链；去 # 生效")
+
+
+def test_mtp_user_override_wins():
+    """用户在覆盖框显式传 --spec-type/--spec-default → 面板 auto/off 均不追加 MTP 旗标，
+    用户旗标原样生效（12-05 新定规后 auto 本就不启用；覆盖是用户决定的唯一显式通道之一）"""
+    import recommend as R
+    st = {"name": "test-MTP.gguf", "path": "/tmp/test-MTP.gguf", "is_moe": False,
+          "total_b": 9, "file_gb": 5.2, "layers": 32, "mtp_layers": 3,
+          "expert_gb": 0, "other_gb": 0, "kv_bpt": 0.0,
+          "ssm_state_gb": 0.0, "kv_layers": 0, "ssm_layers": 0,
+          "expert_count": 0, "active_experts": 0, "active_b": 9}
+    hw = R.Hardware(ram_gb=64, physical_cores=12, logical_cores=24,
+                    cpu_brand="Test", gpus=[{"name": "Test", "vram_gb": 24, "integrated": False}],
+                    ram_bw_gbps=48.0, metal_compute=True, vulkan_compute=False)
+    plan = R.recommend(st, hw, ctx=8192, kv_type="q8_0")
+    # 用户显式传 --spec-type ngram-simple → auto 不应启用 draft-mtp
+    cmd = R.build_command(st, hw, plan, "/fake/llama-server",
+                          params={"spec_type": "auto"}, override_args="--spec-type ngram-simple")
+    cmd_str = " ".join(cmd)
+    assert "--spec-type ngram-simple" in cmd_str, f"用户显式 spec-type 应胜出: {cmd_str}"
+    assert "--spec-type draft-mtp" not in cmd_str, f"auto 不应再启用 draft-mtp: {cmd_str}"
+    # 用户传 --spec-default → auto 也不启用
+    cmd2 = R.build_command(st, hw, plan, "/fake/llama-server",
+                           params={"spec_type": "auto"}, override_args="--spec-default")
+    cmd_str2 = " ".join(cmd2)
+    assert "--spec-default" in cmd_str2, f"用户显式 spec-default 应胜出: {cmd_str2}"
+    assert "--spec-type draft-mtp" not in cmd_str2, f"auto 不应再启用: {cmd_str2}"
+    ok("MTP 用户覆盖优先: --spec-type/--spec-default 让 auto-promote 让位")
+
+
+def test_mtp_non_mtp_model_no_spec_flags():
+    """非 MTP 模型 + spec_type=auto → 命令里不得出现任何 spec 旗标（auto 是纯信号，不是有效值）"""
+    import recommend as R
+    st = {"name": "Gemma4-26B-A4B.gguf", "path": "/tmp/Gemma4-26B-A4B.gguf", "is_moe": True,
+          "total_b": 26, "active_b": 4, "file_gb": 15.0, "layers": 60, "mtp_layers": 0,
+          "expert_gb": 14.0, "other_gb": 1.0, "kv_bpt": 0.5,
+          "ssm_state_gb": 0.0, "kv_layers": 60, "ssm_layers": 0,
+          "expert_count": 0, "active_experts": 0}
+    hw = R.Hardware(ram_gb=64, physical_cores=12, logical_cores=24,
+                    cpu_brand="i5", gpus=[{"name": "T", "vram_gb": 8, "integrated": False}],
+                    ram_bw_gbps=48.0, metal_compute=True, vulkan_compute=False)
+    plan = R.recommend(st, hw, ctx=8192, kv_type="q8_0")
+    cmd = R.build_command(st, hw, plan, "llama-server",
+                          params={"spec_type": "auto"}, override_args="")
+    cmd_str = " ".join(cmd)
+    spec_tokens = [t for t in cmd if "spec" in t.lower()]
+    assert not spec_tokens, f"非 MTP 模型 + auto 不应发 spec 旗标: {spec_tokens} (cmd={cmd_str})"
+    ok("非 MTP 模型 + auto: 零 spec 旗标（auto 仅作信号，不下发无效值）")
+
+
+def test_mtp_explicit_concept_values_get_preset():
+    """12-03：显式概念值 draft-mtp（GUI 把 auto 解析成的可见值）在 MTP 模型上同样套设备 preset：
+    GPU n-max 6；CPU n-max 3 + ngram-mod 链；非 MTP 模型不强行套 preset。"""
+    import recommend as R
+    st = {"name": "test-MTP.gguf", "path": "/tmp/test-MTP.gguf", "is_moe": False,
+          "total_b": 9, "file_gb": 5.2, "layers": 32, "mtp_layers": 3,
+          "expert_gb": 0, "other_gb": 0, "kv_bpt": 0.0,
+          "ssm_state_gb": 0.0, "kv_layers": 0, "ssm_layers": 0,
+          "expert_count": 0, "active_experts": 0, "active_b": 9}
+    hw_gpu = R.Hardware(ram_gb=64, physical_cores=12, logical_cores=24,
+                        cpu_brand="Test", gpus=[{"name": "T", "vram_gb": 24, "integrated": False}],
+                        ram_bw_gbps=48.0, metal_compute=True, vulkan_compute=False)
+    plan = R.recommend(st, hw_gpu, ctx=8192, kv_type="q8_0")
+    cmd = R.build_command(st, hw_gpu, plan, "llama-server",
+                          params={"spec_type": "draft-mtp", "spec_draft_n_max": "default"}, override_args="")
+    s = " ".join(cmd)
+    assert "--spec-type draft-mtp" in s and "--spec-draft-n-max 6" in s, \
+        f"GPU 显式 draft-mtp 应套 preset n-max 6: {s}"
+    hw_cpu = R.Hardware(ram_gb=32, physical_cores=8, logical_cores=16,
+                        cpu_brand="Test", gpus=[],
+                        ram_bw_gbps=48.0, metal_compute=False, vulkan_compute=False)
+    plan2 = R.recommend(st, hw_cpu, ctx=4096, kv_type="q8_0")
+    cmd2 = R.build_command(st, hw_cpu, plan2, "/fake/llama-server",
+                           params={"spec_type": "draft-mtp", "spec_draft_n_max": "default"}, override_args="")
+    s2 = " ".join(cmd2)
+    assert "--spec-type draft-mtp" in s2 and "--spec-draft-n-max 3" in s2 and "--spec-type ngram-mod" in s2, \
+        f"CPU 显式 draft-mtp 应套 preset n-max 3 + ngram-mod 链: {s2}"
+    # 非 MTP 模型 + 显式 draft-mtp：用户自己的选择，不强行套 preset
+    st2 = dict(st); st2["mtp_layers"] = 0; st2["name"] = "plain.gguf"; st2["path"] = "/tmp/plain.gguf"
+    plan3 = R.recommend(st2, hw_gpu, ctx=8192, kv_type="q8_0")
+    cmd3 = R.build_command(st2, hw_gpu, plan3, "llama-server",
+                           params={"spec_type": "draft-mtp", "spec_draft_n_max": "default"}, override_args="")
+    s3 = " ".join(cmd3)
+    assert "--spec-type draft-mtp" in s3 and "--spec-draft-n-max" not in s3, \
+        f"非 MTP 模型显式 draft-mtp 不套 preset: {s3}"
+    ok("MTP 显式概念值 draft-mtp: MTP 模型套设备 preset（GPU 6 / CPU 3+链）；非 MTP 模型不套")
+
+
+def test_override_suggestions_user_choice():
+    """12-05 主人新定规：规划器建议值自动填进自定义覆盖框作 # 建议，是否应用由用户定。
+    - MoE 模型：plan 建议值（n-cpu-moe/ubatch/moe-cache-mib）入建议
+    - 用户覆盖已含同名旗标 → 去重不再建议（# 行不计）
+    - 显式选了 MTP → 不再重复建议 MTP 行"""
+    import recommend as R
+    st = {"name": "Gemma4-26B-A4B.gguf", "path": "/tmp/Gemma4-26B-A4B.gguf", "is_moe": True,
+          "total_b": 26, "active_b": 4, "file_gb": 15.0, "layers": 60, "mtp_layers": 0,
+          "expert_gb": 14.0, "other_gb": 1.0, "kv_bpt": 0.5,
+          "ssm_state_gb": 0.0, "kv_layers": 60, "ssm_layers": 0,
+          "expert_count": 0, "active_experts": 0}
+    hw = R.Hardware(ram_gb=64, physical_cores=12, logical_cores=24,
+                    cpu_brand="i5", gpus=[{"name": "T", "vram_gb": 8, "integrated": False}],
+                    ram_bw_gbps=48.0, metal_compute=True, vulkan_compute=False)
+    plan = R.recommend(st, hw, ctx=8192, kv_type="q8_0")
+    if "n_cmoe_recommended" in plan:
+        sugs = R.override_suggestions(st, hw, plan, "llama-server", {"spec_type": "off"}, "")
+        assert any(s.startswith(f"--n-cpu-moe {plan['n_cmoe_recommended']}") for s in sugs), \
+            f"MoE 建议应含 plan 的 n-cpu-moe 值: {sugs}"
+        # 去重：用户已显式给 --n-cpu-moe → 不再建议该项
+        sugs2 = R.override_suggestions(st, hw, plan, "llama-server", {"spec_type": "off"},
+                                       f"--n-cpu-moe {plan['n_cmoe_recommended']}")
+        assert not any("--n-cpu-moe" in s for s in sugs2), f"已含 n-cpu-moe 不应重复建议: {sugs2}"
+        # # 注释行不计入去重（GUI 建议态：整框都是 # 建议行 → 重新计算仍应给出）
+        sugs3 = R.override_suggestions(st, hw, plan, "llama-server", {"spec_type": "off"},
+                                       f"# --n-cpu-moe {plan['n_cmoe_recommended']}")
+        assert any("--n-cpu-moe" in s for s in sugs3), f"# 注释行应忽略、照常建议: {sugs3}"
+    # 显式选了 MTP → 不建议 MTP 行
+    st_m = dict(st); st_m["mtp_layers"] = 3
+    sugs4 = R.override_suggestions(st_m, hw, plan, "llama-server", {"spec_type": "draft-mtp"}, "")
+    assert not any(s.startswith("--spec-type") for s in sugs4), \
+        f"显式 draft-mtp 时不应再建议 MTP 行: {sugs4}"
+    ok("override_suggestions(12-05): MoE 建议入框 / 同名去重（# 行忽略）/ 显式 MTP 不重复建议")
+
+
+def test_gui_spec_display_resolution():
+    """12-05 主人新定规：是否启用投机解码由用户定 —— 信号值 auto/default/空 一律显示 off
+    （不再按 MTP 头自动解析成 draft-mtp/mtp，避免「显示像启用、命令没旗标」歧义）；
+    MTP 模型建议行改走 override_suggestions 填覆盖框；用户显式值不动。"""
+    import sys, os
+    sys.path.insert(0, os.getcwd())
+    import tkinter as tk
+    import gui as G
+    root = tk.Tk(); root.withdraw()
+    try: root.update()
+    except Exception: pass
+    app = G.App(root)
+    # MTP 模型 + auto + vanilla → off（12-05：不再自动解析成 draft-mtp）
+    app.selected = {"name": "x", "path": "/x-mtp.gguf", "mtp_layers": 1}
+    app.pv["spec_type"].set("auto"); app.engine_var.set("vanilla")
+    app._resolve_spec_display()
+    assert app.pv["spec_type"].get() == "off", f"MTP+auto+vanilla 应显示 off（12-05 用户定），实际 {app.pv['spec_type'].get()!r}"
+    # MTP 模型 + auto + ik → off（同上，不再解析成 mtp）
+    app.pv["spec_type"].set("auto"); app.engine_var.set("ik")
+    app._resolve_spec_display()
+    assert app.pv["spec_type"].get() == "off", f"MTP+auto+ik 应显示 off（12-05 用户定），实际 {app.pv['spec_type'].get()!r}"
+    # 非 MTP 模型 + auto → off
+    app.selected = {"name": "y", "path": "/y.gguf", "mtp_layers": 0}
+    app.pv["spec_type"].set("auto")
+    app._resolve_spec_display()
+    assert app.pv["spec_type"].get() == "off", f"非 MTP+auto 应解析 off，实际 {app.pv['spec_type'].get()!r}"
+    # 用户显式 draft-mtp（MTP 模型）→ 不动
+    app.selected = {"name": "z", "path": "/z-mtp.gguf", "mtp_layers": 2}
+    app.pv["spec_type"].set("draft-mtp")
+    app._resolve_spec_display()
+    assert app.pv["spec_type"].get() == "draft-mtp", f"用户显式 draft-mtp 不应被解析改动，实际 {app.pv['spec_type'].get()!r}"
+    ok("GUI spec 显示解析(12-05 用户定): auto/default/空→off（MTP/非 MTP 同）；显式值不动")
+
+
+def test_gui_suggestions_no_reinject_after_dismiss():
+    """12-05 主人报「自动填写的东西删不掉」：注入循环根治 —— 用户删除建议行后置 dismissed，
+    之后框空/面板刷新/重选模型/重启（存档 sug_dismissed）均不再重注入；用户内容永不覆盖。"""
+    import sys, os, json, tempfile
+    sys.path.insert(0, os.getcwd())
+    import tkinter as tk
+    import gui as G
+    root = tk.Tk(); root.withdraw()
+    try: root.update()
+    except Exception: pass
+    app = G.App(root)
+    # 12-05 修订：q4 架构件（PLE/MTP/-np/ctx-checkpoints）已自动注命令、不再发 # 建议行 →
+    # 改用一个 MoE 模型（# 建议行来源 = MoE 规划值 --n-cpu-moe/--ubatch-size/--moe-cache-mib）
+    # 验证 dismiss/不重注入机制（机制本身与模型/引擎无关）。
+    st = {"name": "fake-MoE.gguf", "path": "/tmp/fake-MoE-gui-test.gguf", "arch": "qwen3_moe",
+          "is_moe": True, "total_b": 7, "active_b": 1, "file_gb": 4.0, "layers": 40,
+          "expert_gb": 1.0, "other_gb": 0.5, "kv_bpt": 1024 * 1024,
+          "ssm_state_gb": 0.0, "kv_layers": 40, "ssm_layers": 0,
+          "expert_count": 64, "active_experts": 4, "mtp_layers": 0}
+    app.selected = st
+    app.pv["spec_type"].set("off")
+    app.pv["ctx"].set("32768")   # GUI 默认 65536 会把小 MoE reject；32768 出 moe_split + 建议值
+    app.engine_var.set("auto")   # MoE → tosh（vanilla 强设会走 cpu_only、无 MoE 建议键）
+    app._sug_dismissed_key = None
+    app.ovr.config(state="normal"); app.ovr.delete("1.0", "end")
+    # 存档指向临时文件（防测试污染真实 STATE_FILE）
+    _real_state_file = G.STATE_FILE
+    _tmp_state = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
+    _tmp_state.write(b"{}"); _tmp_state.close()
+    G.STATE_FILE = _tmp_state.name
+    try:
+        # 1) 框空且未 dismissed → 注入 MoE 建议行（# --n-cpu-moe / --ubatch-size / --moe-cache-mib）
+        app._refresh_recommend()
+        ovr1 = app.ovr.get("1.0", "end")
+        assert ("--n-cpu-moe" in ovr1 or "--ubatch-size" in ovr1 or "--moe-cache-mib" in ovr1), \
+            f"空框应自动注入 MoE 建议行: {ovr1!r}"
+        # 2) 用户删掉建议行（keyup → _on_ovr_edit 置 dismissed）
+        app.ovr.delete("1.0", "end")
+        app._on_ovr_edit()
+        ovr2 = app.ovr.get("1.0", "end")
+        assert ovr2.strip() == "", f"删除后应保持空、不再重注入: {ovr2!r}"
+        assert app._sug_dismissed_key == st["path"], "dismissed 应记住该模型"
+        # 3) 面板再刷新（参数变化）→ 仍不重注入
+        app._refresh_recommend()
+        assert app.ovr.get("1.0", "end").strip() == "", "面板刷新后不应重注入已删除的建议"
+        # 4) dismissed 已持久化（重启后 _on_select 读 sug_dismissed 不重注入）
+        with open(_tmp_state.name, encoding="utf-8") as f:
+            saved = json.load(f)
+        assert (saved.get(st["path"]) or {}).get("sug_dismissed") is True, \
+            f"sug_dismissed 应写存档: {saved.get(st['path'])}"
+    finally:
+        G.STATE_FILE = _real_state_file
+        try: os.unlink(_tmp_state.name)
+        except OSError: pass
+    ok("GUI 建议行可删除(12-05): 删除即 dismissed，刷新/重启不重注入；用户内容不被覆盖")
 
 
 # ============== 语法检查 ==============
@@ -882,7 +1459,9 @@ GUI_SUBPROC = {"test_gui_headless_37_params", "test_gui_button_bindings",
                 "test_state_persistence_save_load", "test_gui_gen_command_click",
                 "test_gui_upgrade_row", "test_gui_image_page",
                 "test_spawn_env_fa_amd", "test_green_chain_headless",
-                "test_cache_reuse_default_256"}
+                "test_cache_reuse_default_256",
+                "test_apply_prefill_zone3_untouched",
+                "test_gui_spec_display_resolution"}
 
 
 def _run_gui_in_subprocess(test_fn):
@@ -1116,18 +1695,22 @@ if __name__ == "__main__":
         test_model_stats_parsing,
         test_recommend_basic,
         test_recommend_moe_clamps_ncmoe,
+        test_qwen4exp_planner_vanilla,
         test_prefill_moe_uses_ngl999,
         test_prefill_dense_reject_gpu_ram_budget,
         test_prefill_batch_ubatch_prefill_optimized,
         test_build_cmd_default_skip,
         test_build_cmd_auto_emits,
         test_build_cmd_specific_values,
+        test_build_cmd_moe_cache_engine_gate,
         test_build_cmd_moe_params_only_for_moe,
         test_build_cmd_tosh_dynamic_moe_gate,
         test_build_cmd_clear_mode_override,
         test_build_cmd_clear_mode_clear,
         test_build_cmd_new_params_boundary,
         test_build_cmd_override_conflict_resolution,
+        test_override_conflicts_distinguishes_append,
+        test_apply_prefill_zone3_untouched,
         test_build_cmd_spec_draft_model_guard,
         test_mtp_cands_autodetect,
         test_scan_models_skips_mtp,
@@ -1136,6 +1719,7 @@ if __name__ == "__main__":
         test_spawn_env_fa_amd,
         test_green_chain_headless,
         test_cache_reuse_default_256,
+        test_cpu_affinity_ik_inject,
         test_upgrade_pick_asset,
         test_upgrade_rotate,
         test_upgrade_current_num,
@@ -1149,6 +1733,15 @@ if __name__ == "__main__":
         test_pick_engine_dense_no_metal_to_vanilla,
         test_state_persistence_save_load,
         test_integration_35b_moe_e2e,
+        test_mtp_auto_promote_gpu,
+        test_mtp_tosh_nmax_clamp,
+        test_mtp_auto_promote_cpu_chain,
+        test_mtp_user_override_wins,
+        test_mtp_non_mtp_model_no_spec_flags,
+        test_mtp_explicit_concept_values_get_preset,
+        test_override_suggestions_user_choice,
+        test_gui_spec_display_resolution,
+        test_gui_suggestions_no_reinject_after_dismiss,
     ]
     print(f"开始运行 {len(tests)} 项回归测试...\n")
     for t in tests:
